@@ -13,7 +13,7 @@ import qualified Data.ByteString.Char8     as C
 import           Data.Foldable             (for_, toList)
 import qualified Data.Hashable             as Hashable
 import           Data.IORef                (readIORef, writeIORef)
-import           Data.List                 (find, findIndex, group, nub, sort)
+import           Data.List                 (find, findIndex, group, nub, sort, sortOn)
 import           Data.Maybe                (fromMaybe, listToMaybe, maybeToList)
 import           Data.Time.Clock.POSIX     (getPOSIXTime)
 import           Data.Word                 (Word32)
@@ -396,7 +396,9 @@ router04 :: [Server] -> Key -> Maybe Server
 router04 live k =
   let hashedKey = Hashable.hash k
       searchF s = sid s < hashedKey
-      servers' = sort live
+      -- 0.4 sorted them with a stable sort and an Ord instance that compared
+      -- sid alone, so servers with the same sid kept the order given.
+      servers' = sortOn sid live
   in if null servers'
       then Nothing
       else Just $ fromMaybe (last servers') (find searchF servers')
