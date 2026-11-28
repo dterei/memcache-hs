@@ -23,8 +23,9 @@ import Data.Char (isAscii, isPrint, showLitChar)
 note :: e -> Maybe a -> Either e a
 note e = maybe (Left e) Right
 
--- | Read a number from a reply. Memcached writes value lengths, CAS values,
--- flags and counter values as plain decimal digits, so accept exactly that: at
+-- | Read a number that a server sent. Memcached writes value lengths, CAS
+-- values, flags and counter values as plain decimal digits, and ElastiCache
+-- writes its configuration's version that way, so accept exactly that: at
 -- least one digit and nothing else, not even a sign or a space. A number too
 -- large for the type is rejected rather than wrapped around.
 readDecimal :: (Integral a, Bounded a) => ByteString -> Maybe a

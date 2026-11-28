@@ -196,6 +196,16 @@ import qualified Database.Memcache.ElastiCacheClient as EC
 Discovery connects to the configuration endpoint like any other server, so it
 fails for a cluster running a memcached older than 1.6.10.
 
+Each configuration has a version, which goes up as nodes are added or
+removed. A refresh applies a configuration only if its version is higher than
+that of the one applied last, the first discovery's included, so that a reply
+from an endpoint that hasn't caught up yet can't roll the node list back. A
+version that goes backwards is then ignored until it passes the one applied
+last, or the client is made again. AWS's own cluster client does the same,
+except that its refreshes don't count the configuration it was made with, so
+the first of them to read a configuration applies it even at a lower or the
+same version.
+
 ### Upgrading from 0.4
 
 Version 0.5 requires memcached 1.6.10 or newer and refuses an older server, so
