@@ -97,7 +97,7 @@ also have the following concepts exposed by Memcached:
               version matches it, except that a 'Version' of @0@ skips the
               check.
 
-  [@expiration@] Each value pair has an 'Expiration' associated with it. Once a
+  [@expiration@] Each value pair has an 'Expiration' associated with it. Once
                  a value expires, it will no longer be returned from the cache
                  until a new value for that key is set. Expirations come in two
                  forms, the first form interprets the expiration value as the
@@ -107,7 +107,31 @@ also have the following concepts exposed by Memcached:
                  is greater than 30 days however (@2592000@), the expiration
                  field is instead interpreted as a UNIX timestamp (the number
                  of seconds since epoch). The timestamp specifies the date at
-                 which the value should expire.
+                 which the value should expire, so one in the past expires it
+                 at once. memcached takes an expiration as a signed 32-bit
+                 number, so the latest timestamp it takes is @2147483647@
+                 (2^31 - 1), 03:14:07 UTC on 19 January 2038: use that or
+                 less. This client sends a larger one, up to 'maxBound', as
+                 it is, and what memcached does with it depends on its
+                 version. memcached 1.6.45 and later reject the request with
+                 @CLIENT_ERROR@, which the operation throws as
+                 v'ProtocolError' 'BadCommand', and carry out none of it:
+                 'touch' and 'gat' leave the value's expiration as it was,
+                 and 'increment' and 'decrement' fail even for a key that
+                 exists. Earlier releases do the same on a 32-bit system, but
+                 on a 64-bit one read such a number as negative, and so in
+                 the past: they report success, but the value expires at
+                 once. 'set', 'setMany', 'add', 'replace' and 'cas' return a
+                 version for a value that is already gone, 'touch' returns a
+                 version too, and 'gat' returns the value it finds, which
+                 then expires. 'increment' and 'decrement' create a missing
+                 key with the 'Initial' value and return it, but the key
+                 expires at once, so each call returns the 'Initial' value
+                 again. For those two, though, 'maxBound' isn't sent: it
+                 means that a missing key isn't created. For 'flush',
+                 memcached rejects such a time from 1.6.40 on, and 'flush'
+                 throws, flushing nothing; read as negative, the time
+                 flushes at once.
 
   [@flags@] Each value can have a small amount of fixed metadata associated
             with it beyond the value itself, these are the 'Flags'.
@@ -528,6 +552,16 @@ deleteMany c keys = do
 -- rather than immediately. The servers are flushed in turn, and one that
 -- fails, or gives a reply other than @OK@, throws and leaves the servers
 -- after it unflushed.
+--
+-- As with an 'Expiration', a time of up to 30 days (@2592000@) is a number of
+-- seconds from now, and a larger one a Unix time, up to @2147483647@
+-- (2^31 - 1), since memcached takes it as a signed 32-bit number. memcached
+-- 1.6.40 and later reject a time of @2147483648@ or more, 'maxBound'
+-- included, with @CLIENT_ERROR@, and flush nothing; 'flush' then throws
+-- v'ProtocolError' 'BadCommand'. Earlier releases do the same on a 32-bit
+-- system, but on a 64-bit one read such a time as negative, and flush at
+-- once, as with 'Nothing'. memcached flushes nothing, though, for a Unix time
+-- from before it started.
 flush :: Client -> Maybe Expiration -> IO ()
 flush c e = do
   results <- allOpExpecting c "FLUSH" ["OK"] (flushRequest e)
