@@ -143,6 +143,7 @@ import           Database.Memcache.Errors
 import qualified Database.Memcache.Ketama as Ketama
 import           Database.Memcache.Server
 import           Database.Memcache.Types
+import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (slotTaken))
 
 import           Control.Concurrent       (threadDelay)
@@ -293,24 +294,6 @@ defaultOptions = Options {
 instance Default Options where
   def = defaultOptions
 
--- | Memcached cluster.
-data Cluster = Cluster {
-        -- | Either servers that discovery replaces, or a fixed set of servers
-        -- and their ketama ring, built on first use.
-        cServers         :: Either (MVar (V.Vector Server)) (V.Vector Server, Ketama.Ring),
-        -- | For servers in an 'MVar': the ketama ring last built and the
-        -- servers it was built for.
-        cRingCache       :: IORef (V.Vector Server, Ketama.Ring),
-
-        -- See @Options@ for description of these values.
-
-        cRetries         :: {-# UNPACK #-} !Int,
-        cFailDelay       :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cDeadDelay       :: !NominalDiffTime,
-        cTimeout         :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cGetServerForKey :: Cluster -> Key -> IO (Maybe Server)
-    }
-
 -- | Get the currently configured servers.
 getServers :: Cluster -> IO (V.Vector Server)
 getServers = either readMVar (pure . fst) . cServers
@@ -323,8 +306,13 @@ getServers = either readMVar (pure . fst) . cServers
 -- Every cluster made by 'setServers' shares that cache with the one it was
 -- made from, so alternating between two clusters with different hosts in
 -- their 'MVar's rebuilds the ring on each switch.
+--
+-- A client made by ElastiCache discovery has a thread that replaces its
+-- servers, which @quit@ stops. That thread doesn't replace the servers given
+-- here, so @quit@ on a cluster made from such a client by 'setServers' leaves
+-- the thread running.
 setServers :: Cluster -> Either (MVar (V.Vector Server)) (V.Vector Server) -> Cluster
-setServers c servers = c { cServers = fmap withRing servers }
+setServers c servers = c { cServers = fmap withRing servers, cStopRefresh = pure () }
 
 -- | Establish a new connection to a group of Memcached servers.
 newCluster :: [ServerSpec] -> Options -> IO Cluster
@@ -341,7 +329,8 @@ newCluster hosts Options{..} = do
             cFailDelay = toMicroseconds optsFailRetryDelay,
             cDeadDelay = fromRational $ toRational optsDeadRetryDelay / 1000,
             cTimeout   = toMicroseconds optsServerTimeout,
-            cGetServerForKey = optsGetServerForKey
+            cGetServerForKey = optsGetServerForKey,
+            cStopRefresh = pure ()
         }
 
 -- | Convert a duration in milliseconds to the microseconds that 'threadDelay'
