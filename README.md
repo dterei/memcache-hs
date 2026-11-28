@@ -119,6 +119,15 @@ backend fails, so behind it, a request for a key on a failed backend marks the
 whole proxy dead: at once if the request mustn't be sent twice, and otherwise
 once its retries get the same reply.
 
+memcached at its connection limit (`-c`, 1024 by default) answers a new
+connection with `ERROR Too many open connections` and closes it. That is a
+failure too, as a refused connection is. Nothing has been sent yet, so the
+operation is retried, even one that mustn't be sent twice. Once every attempt
+has got that reply, it fails with `ServerError` and the server is marked dead,
+so in a cluster its keys go to other servers until `optsDeadRetryDelay` has
+passed. Other `ERROR` replies, which memcached sends for a command it doesn't
+know, fail at once with `UnknownOp`.
+
 ### Servers and authentication
 
 `newClient` takes one `ServerSpec` per server, and routes each key to one of
