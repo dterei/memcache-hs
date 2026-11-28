@@ -10,6 +10,7 @@ Portability : GHC
 Small helpers shared by the library's modules. Not exposed.
 -}
 module Database.Memcache.Util (
+        maxValueLength,
         note,
         withDetail
     ) where
@@ -34,3 +35,14 @@ withDetail problem detail = problem <> ": " <> escape kept <> ellipsis
     escapeChar c
         | isAscii c && isPrint c && c /= '\\' = (c :)
         | otherwise                          = showLitChar c
+
+-- | The longest value the client stores or reads: 1 GiB, memcached's
+-- @ITEM_SIZE_MAX_UPPER_LIMIT@, the largest item size limit (@-I@) it allows.
+-- An item holds its key and a header as well as its value, so no memcached
+-- server can store a value this long. The operations in
+-- "Database.Memcache.Client" that store a value reject a longer one before
+-- anything is sent, and 'Database.Memcache.Socket.recvResponse' rejects a
+-- reply that claims a longer one before reading any of it, so that the
+-- client can read back any value it can store.
+maxValueLength :: Int
+maxValueLength = 1024 * 1024 * 1024

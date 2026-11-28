@@ -38,7 +38,7 @@ import           Data.IORef                (atomicModifyIORef', newIORef, readIO
 import           Data.List                 (find, isInfixOf, isPrefixOf, nub)
 import           Foreign.Marshal.Alloc     (mallocBytes)
 import           GHC.Clock                 (getMonotonicTime)
-import           GHC.Conc                  (ThreadStatus (..), threadStatus)
+import           GHC.Conc                  (ThreadStatus (..), getAllocationCounter, threadStatus)
 import           System.IO.Error           (isDoesNotExistError)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
@@ -401,8 +401,36 @@ main = hspec $ do
         _ <- forkIO $ N.sendAll right "VA 5\r\nhe" >> N.close right
         recvResponse connection `shouldThrow` isUnexpectedEOF
 
-    it "rejects unreasonably large value lengths" $
-      recvResponseFrom "VA 134217729\r\n" `shouldThrow` isBadLength
+    -- Receive a reply that claims a value of the given length, sends the
+    -- first three bytes of it, and closes the connection. So a length that
+    -- is accepted ends in UnexpectedEOF, rather than waiting for the rest.
+    let recvClaimingValue n =
+          bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, right) -> do
+            connection <- newConnection left
+            _ <- forkIO $ N.sendAll right ("VA " <> n <> "\r\nabc") >> N.close right
+            recvResponse connection
+
+    -- 1 GiB is the longest value the client sends, and more than any
+    -- memcached server can store.
+    it "rejects a value length over 1 GiB" $
+      forM_ ["1073741825", "2147483648", "9223372036854775807"] $ \n ->
+        recvClaimingValue n `shouldThrow` isBadLength
+
+    -- A length of up to 1 GiB is accepted. A length over 128 MiB used to be
+    -- rejected, so a value memcached had stored couldn't be read.
+    it "accepts a value length of up to 1 GiB" $
+      forM_ ["134217729", "1073741824"] $ \n ->
+        recvClaimingValue n `shouldThrow` isUnexpectedEOF
+
+    -- The value is read as it arrives, not allocated whole first, so a reply
+    -- of a few bytes that claims 1 GiB doesn't make the client allocate
+    -- 1 GiB. The allocation counter counts down, and counts only this
+    -- thread, which is the one that reads.
+    it "reads a value claimed to be 1 GiB as it arrives, without allocating it first" $ do
+      start <- getAllocationCounter
+      recvClaimingValue "1073741824" `shouldThrow` isUnexpectedEOF
+      end <- getAllocationCounter
+      (start - end) `shouldSatisfy` (< 16 * 1024 * 1024)
 
     it "rejects an unterminated response line" $
       recvResponseFrom (C.replicate (16 * 1024) 'x') `shouldThrow` isBadLength
@@ -865,6 +893,17 @@ main = hspec $ do
       -- Sent twice, as a protocol error is retried once on a new connection.
       withClient [MR "VA (3) f2 c7\r\nfoo\r\n", MR "VA (3) f2 c7\r\nfoo\r\n"] $ \client ->
         Client.get client "key" `shouldThrow` isBadLength
+
+    -- memcached started with -I over 128m stores such a value. The client
+    -- used to refuse to read one, and to mark the server dead for it. One
+    -- attempt, of 10 s, as reading the value can take longer than the
+    -- default 750 ms on a busy machine.
+    it "gets a value over 128 MiB without marking the server dead" $ do
+      let value = C.replicate (128 * 1024 * 1024 + 1) 'v'
+      withServerAndClientOpts patient { Client.optsServerRetries = 0 }
+        [MR ("VA " <> asDecimal (B.length value) <> " f2 c7\r\n" <> value <> "\r\n")] $ \_ client -> do
+          Client.get client "key" `shouldReturn` Just (value, 2, 7)
+          Cluster.getServers client >>= mapM_ (\s -> readIORef (Server.failed s) `shouldReturn` 0)
 
     it "gets and touches a value" $
       withServerAndClient [MR "VA 3 f2 c7\r\nfoo\r\n", MR "EN\r\n"] $ \server client -> do
@@ -3831,8 +3870,8 @@ withRefusingClient opts action =
   withBoundSocket (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1))) $ \port ->
     Client.withClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth] opts action
 
--- | The longest value the client sends: 1 GiB, the largest item memcached can
--- store.
+-- | The longest value the client sends: 1 GiB, more than any memcached server
+-- can store.
 valueLimit :: Int
 valueLimit = 1073741824
 

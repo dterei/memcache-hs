@@ -36,6 +36,7 @@ module Database.Memcache.Socket (
 
 import           Database.Memcache.Errors
 import           Database.Memcache.Types
+import           Database.Memcache.Util    (maxValueLength)
 
 import           Control.Monad             (unless)
 import           Data.ByteString           (ByteString)
@@ -149,6 +150,12 @@ sendRaw :: Connection -> ByteString -> IO ()
 sendRaw (Connection s _) = N.sendAll s
 
 -- | Receive and decode one Meta Text response.
+--
+-- A @VA@ reply's value is read if it is at most 1 GiB long, the longest value
+-- the operations in "Database.Memcache.Client" send; no memcached server can
+-- store a value that long. A reply that claims a longer value throws
+-- 'BadLength' before any of the value is read, as does one whose length is
+-- missing or malformed.
 recvResponse :: Connection -> IO Response
 recvResponse s = do
   line <- recvLine s
@@ -164,8 +171,11 @@ recvResponse s = do
       [] | code == "VA" -> throwIO $ ProtocolError BadLength { protocolError = "invalid value length" }
       _ -> return $ Response code tokens B.empty
   where
+    -- 'recvExact' reads the value as it arrives, at most 64 KiB at a time, so
+    -- the memory it holds grows with the bytes that arrive, not with the
+    -- length claimed.
     parseLength x = case readDecimal x of
-      Just n | n <= 128 * 1024 * 1024 -> return n
+      Just n | n <= maxValueLength -> return n
       _ -> throwIO $ ProtocolError BadLength { protocolError = "invalid value length" }
 
     -- Split the line as memcached does: on spaces alone, after removing the
@@ -465,10 +475,11 @@ touchRequest key expiry = render (B.length (wireKey key)) $
 -- that "Database.Memcache.Server" makes check the server's version, but a
 -- connection made with 'newConnection' directly does not.
 --
--- Nor send it with a value longer than 1 GiB, the largest item memcached can
--- store: from 2147483646 bytes, every memcached release up to 1.6.45 runs the
--- value's bytes as commands. The operations in "Database.Memcache.Client" check
--- the length before sending anything, but this encodes a value of any length.
+-- Nor send it with a value longer than 1 GiB, more than any memcached server
+-- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs
+-- the value's bytes as commands. The operations in "Database.Memcache.Client"
+-- check the length before sending anything, but this encodes a value of any
+-- length.
 storeRequest :: StoreMode -> WireKey -> Value -> Flags -> Expiration -> Version -> ByteString
 storeRequest mode key value flags expiry version = render (B.length (wireKey key) + B.length value) $
   bytes cmdMetaSet <> bytes " " <> bytes (wireKey key) <> bytes " " <> intDec (B.length value)
@@ -485,10 +496,11 @@ storeRequest mode key value flags expiry version = render (B.length (wireKey key
 -- that "Database.Memcache.Server" makes check the server's version, but a
 -- connection made with 'newConnection' directly does not.
 --
--- Nor send it with a value longer than 1 GiB, the largest item memcached can
--- store: from 2147483646 bytes, every memcached release up to 1.6.45 runs the
--- value's bytes as commands. The operations in "Database.Memcache.Client" check
--- the length before sending anything, but this encodes a value of any length.
+-- Nor send it with a value longer than 1 GiB, more than any memcached server
+-- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs
+-- the value's bytes as commands. The operations in "Database.Memcache.Client"
+-- check the length before sending anything, but this encodes a value of any
+-- length.
 setManyRequest :: WireKey -> Value -> Flags -> Expiration -> Int -> ByteString
 setManyRequest key value flags expiry opaque = render (B.length (wireKey key) + B.length value) $
   bytes cmdMetaSet <> bytes " " <> bytes (wireKey key) <> bytes " " <> intDec (B.length value)
@@ -515,10 +527,11 @@ arithmeticRequest mode key initial delta expiry version = render (B.length (wire
 -- that "Database.Memcache.Server" makes check the server's version, but a
 -- connection made with 'newConnection' directly does not.
 --
--- Nor send it with a value longer than 1 GiB, the largest item memcached can
--- store: from 2147483646 bytes, every memcached release up to 1.6.45 runs the
--- value's bytes as commands. The operations in "Database.Memcache.Client" check
--- the length before sending anything, but this encodes a value of any length.
+-- Nor send it with a value longer than 1 GiB, more than any memcached server
+-- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs
+-- the value's bytes as commands. The operations in "Database.Memcache.Client"
+-- check the length before sending anything, but this encodes a value of any
+-- length.
 modifyRequest :: StoreMode -> WireKey -> Value -> Version -> ByteString
 modifyRequest mode key value version = render (B.length (wireKey key) + B.length value) $
   bytes cmdMetaSet <> bytes " " <> bytes (wireKey key) <> bytes " " <> intDec (B.length value)
