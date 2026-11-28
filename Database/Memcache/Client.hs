@@ -39,7 +39,9 @@ We support the following logic for handling failure in operations:
 
 * __Timeouts__: we time out any attempt at an operation that takes longer
                 than 'optsServerTimeout', including time spent waiting for a
-                free connection to the server, and consider it failed.
+                free connection to the server, and consider it failed. The
+                batches of 'getMany', 'setMany' and 'deleteMany' have that
+                time for each reply instead, as their single requests would.
 
 * __Retry__: on operation failure (a timeout, a network error, or a
              @SERVER_ERROR@ reply whose text names no status, such as
@@ -266,6 +268,14 @@ get c k = do
     _ -> failResponse response "GET"
 
 -- | Fetch many keys. Missing keys are omitted from the result.
+--
+-- The requests to each server are pipelined, in batches of up to 256 keys.
+-- Each reply in a batch has its own 'optsServerTimeout', as a 'get' would:
+-- the first reply's also covers waiting for a connection and sending the
+-- batch, and each later reply's starts once the reply before it has been
+-- read. So a server that sends each reply just in time can hold a batch of
+-- /n/ keys for about /n/ + 1 timeouts per attempt, as /n/ calls to 'get'
+-- would.
 getMany :: Client -> [Key] -> IO [(Key, (Value, Flags, Version))]
 getMany c keys = do
   replies <- keyedBatchOp c [(key, getManyRequest) | key <- keys]
@@ -323,11 +333,15 @@ set c k v f e = store c k v f e 0 Set "SET"
 -- sent, so an invalid key or a value larger than 1 GiB stores nothing. Every
 -- value is therefore evaluated before the first request is sent. Each
 -- server's pairs are sent in batches of up to 256 that close early once their
--- requests reach 1 MiB (a larger request goes alone), and each batch, like a
--- 'set', must finish within 'optsServerTimeout'. When a server fails
--- part-way through, the requests it was handling are sent again, storing the
--- same values; the versions returned are from the retry. If this throws,
--- some of the pairs may have been stored.
+-- requests reach 1 MiB (a larger request goes alone). Each reply in a batch
+-- has its own 'optsServerTimeout', as a 'set' would: the first reply's also
+-- covers waiting for a connection and sending the batch, and each later
+-- reply's starts once the reply before it has been read. So a server that
+-- sends each reply just in time can hold a batch of /n/ pairs for about
+-- /n/ + 1 timeouts per attempt, as /n/ calls to 'set' would. When a server
+-- fails part-way through, the requests it was handling are sent again,
+-- storing the same values; the versions returned are from the retry. If this
+-- throws, some of the pairs may have been stored.
 setMany :: Client -> [(Key, Value, Flags, Expiration)] -> IO [(Key, Version)]
 setMany c items = do
   mapM_ (\(_, v, _, _) -> checkValue v) items
@@ -503,6 +517,12 @@ delete c k ver = do
 
 -- | Delete many keys, pipelining the requests to each server as 'getMany'
 -- does. The deletes are unconditional, like 'delete' with a version of @0@.
+--
+-- As in 'getMany', each reply in a batch of up to 256 keys has its own
+-- 'optsServerTimeout', the first reply's also covering waiting for a
+-- connection and sending the batch. So a server that sends each reply just in
+-- time can hold a batch of /n/ keys for about /n/ + 1 timeouts per attempt,
+-- as /n/ calls to 'delete' would.
 --
 -- This returns once each key has been deleted or found missing, without
 -- saying which: when a server fails part-way through, the requests it was
