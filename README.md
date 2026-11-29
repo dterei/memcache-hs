@@ -243,13 +243,14 @@ While old and new versions run side by side, as in a rolling deploy, they read
 and write a moved key on different servers. One can then read a stale copy of
 a key that the other has changed or deleted, until the copy expires. To avoid
 that, either switch every instance at once, at a quiet time, optionally
-flushing the cache afterwards, or switch in stages, deploying each step to
-every instance before starting the next:
+flushing the cache afterwards, or switch in stages with 0.5.x, the last
+version with 0.4's router, deploying each step to every instance before
+starting the next:
 
-1. Upgrade with `optsGetServerForKey = legacyServerForKey`, 0.4's router,
-   now deprecated, from `Database.Memcache.Cluster`. Keys stay where they
-   are, as long as the build uses the same `hashable` version and platform
-   as before. With `-Werror`, also pass `-Wno-deprecations`.
+1. Upgrade to 0.5.x with `optsGetServerForKey = legacyServerForKey`, 0.4's
+   router, deprecated there, from `Database.Memcache.Cluster`. Keys stay
+   where they are, as long as the build uses the same `hashable` version and
+   platform as before. With `-Werror`, also pass `-Wno-deprecations`.
 2. Add a second client for the same servers that uses `ketamaServerForKey`.
    Whenever a key is changed or deleted, also delete it through that client,
    unless both clients send it to the same server.
@@ -258,9 +259,10 @@ every instance before starting the next:
 4. Once your longest expiry time has passed since step 3 was on every
    instance, remove the second client. If some keys never expire, flush the
    cache instead of waiting, and then remove the second client.
+5. Upgrade from 0.5.x.
 
-The
-[`Database.Memcache.Cluster`](https://hackage.haskell.org/package/memcache/docs/Database-Memcache-Cluster.html)
+The 0.5.1.0
+[`Database.Memcache.Cluster`](https://hackage.haskell.org/package/memcache-0.5.1.0/docs/Database-Memcache-Cluster.html)
 documentation has the details.
 
 `optsServerRetries` changed too. It now counts the retries after an

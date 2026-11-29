@@ -14,8 +14,7 @@ A timeout that the action it limits can start again, with which the batches of
 
 This module uses CPP, to leave out "GHC.Event" on Windows, and that is why it
 is a module of its own: CPP joins each line that ends in a backslash to the
-next, which breaks a string continued across lines with a string gap, as the
-deprecation message in "Database.Memcache.Cluster" is.
+next, which breaks a string continued across lines with a string gap.
 -}
 module Database.Memcache.Timeout (
         timeoutRestartable

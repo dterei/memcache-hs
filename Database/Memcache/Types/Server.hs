@@ -30,9 +30,7 @@ import           Network.Socket                 (HostName, ServiceName)
 data Server = Server {
         -- | Hash of the server's host and port. The 'Eq' and 'Ord' instances
         -- compare it first, and then the host and port, so two servers whose
-        -- hashes collide are still different servers. Only the deprecated
-        -- @legacyServerForKey@ routes keys by this value; see
-        -- "Database.Memcache.Cluster".
+        -- hashes collide are still different servers.
         sid    :: {-# UNPACK #-} !Int,
         -- | Connection pool to server. It holds slots rather than
         -- connections, so that waiting for a free slot is all a request does
