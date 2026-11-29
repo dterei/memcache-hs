@@ -61,6 +61,7 @@ main = do
           describe "server at its connection limit" $ connectionLimitSpecs path authfile
           describe "Unix socket" $ unixSocketSpecs path
           describe "server out of memory" $ outOfMemorySpecs fullPort
+          describe "server with a 256 MiB item size limit" $ largeItemSpecs path
           describe "ElastiCache discovery" $ elastiCacheSpecs port
 
 integrationSpecs :: Int -> Spec
@@ -570,6 +571,25 @@ outOfMemorySpecs port =
     -- left for it either: memcached replies "Out of memory allocating new item".
     M.increment client "integration-counter" 0 1 0 0 `shouldThrow` (== M.OpError M.ErrOutOfMemory)
     fmap first <$> M.get client "integration-fill-0" `shouldReturn` Just "x"
+
+-- | Tests against a memcached started with -I 256m, which stores values over
+-- 128 MiB. It needs -m of at least twice that, but takes memory only as it
+-- stores items.
+largeItemSpecs :: FilePath -> Spec
+largeItemSpecs executable =
+  it "stores a value over 128 MiB and reads it back" $
+    withMemcached executable ["-I", "256m", "-m", "1024"] $ \port -> do
+      -- Each attempt has 10 s, as sending or reading the value can take
+      -- longer than the default 750 ms on a busy machine.
+      client <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth]
+        M.def { M.optsServerTimeout = 10000 }
+      let key = "integration-over-128-mib"
+          value = B.replicate (128 * 1024 * 1024 + 1) 'v'
+      version <- M.set client key value 5 0
+      M.get client key `shouldReturn` Just (value, 5, version)
+      M.gat client key 0 `shouldReturn` Just (value, 5, version)
+      M.getMany client [key] `shouldReturn` [(key, (value, 5, version))]
+      M.quit client
 
 -- | ElastiCache discovery against plain memcached, which has no config
 -- command: it answers config get cluster with ERROR and keeps the connection

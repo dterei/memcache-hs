@@ -275,6 +275,11 @@ data Options = Options {
         -- checking the version) or using the connection, is a server failure
         -- like any other, however long the attempt waited first.
         --
+        -- A large value must be sent or read whole within this time too, so
+        -- over a network, values of more than a few tens of MiB can need
+        -- more than the default: at 1 Gbit/s, 750 ms carries less than
+        -- 90 MiB.
+        --
         -- Default is 750ms.
         optsServerTimeout        :: Milli,
         -- | Figure out which server to talk to for a given key.

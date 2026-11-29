@@ -151,6 +151,20 @@ also have the following concepts exposed by Memcached:
   [@flags@] Each value can have a small amount of fixed metadata associated
             with it beyond the value itself, these are the 'Flags'.
 
+  [@value size@] A value can be up to 1 GiB long. The operations that store
+                 one throw 'OpError' 'ErrValueTooLarge' for a longer value
+                 before sending anything, and a reply that claims a longer
+                 value throws v'ProtocolError' 'BadLength'. memcached stores
+                 values only up to its item size limit (@-I@, 1 MiB by
+                 default and 1 GiB at most), and answers a longer one with
+                 'ErrValueTooLarge' too. The limit is on the whole item,
+                 which holds the key and a header as well as the value, so
+                 even at @-I 1024m@ memcached refuses a value of exactly
+                 1 GiB. An attempt must send or read the whole value within
+                 'optsServerTimeout', so over a network, a value of more
+                 than a few tens of MiB can need more than the default
+                 750 ms: at 1 Gbit/s, 750 ms carries less than 90 MiB.
+
 Usage is roughly as follows:
 
 > {-# LANGUAGE OverloadedStrings #-}
@@ -214,6 +228,7 @@ import           Database.Memcache.Server
 import           Database.Memcache.Socket
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
+import           Database.Memcache.Util    (maxValueLength)
 
 import           Control.Exception         (uninterruptibleMask_)
 import           Control.Monad             (foldM, forM_, when)
@@ -364,9 +379,9 @@ touch c k e = do
 -- | Store a new (or overwrite existing) key-value pair, returning its @Version@
 -- identifier. Use an expiration value of @0@ to store forever.
 --
--- A value larger than 1 GiB, the largest item any memcached server can store,
--- throws 'OpError' 'ErrValueTooLarge' before anything is sent, as it does in
--- every operation that stores a value.
+-- A value larger than 1 GiB, more than any memcached server can store, throws
+-- 'OpError' 'ErrValueTooLarge' before anything is sent, as it does in every
+-- operation that stores a value.
 set :: Client -> Key -> Value -> Flags -> Expiration -> IO Version
 set c k v f e = store c k v f e 0 Set "SET"
 
@@ -460,11 +475,6 @@ store c k v f e ver mode operation = do
   case status of
     NoError -> return $ responseCas response
     _ -> failResponse response operation
-
--- | 1 GiB, memcached's @ITEM_SIZE_MAX_UPPER_LIMIT@. No memcached server can
--- store a larger item, so none can store a longer value.
-maxValueLength :: Int
-maxValueLength = 1073741824
 
 -- | Reject a value longer than @maxValueLength@ before anything is sent.
 -- memcached can't store it, and one longer than 2147483645 bytes would make
