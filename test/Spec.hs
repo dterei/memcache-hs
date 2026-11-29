@@ -77,7 +77,7 @@ main = hspec $ do
     it "rejects a key whose base64 form exceeds 250 bytes" $ do
       -- 186 bytes encode to 248 base64 bytes; 187 bytes encode to 252.
       fmap (B.length . wireKey) (encodeKey (C.replicate 186 ' ')) `shouldBe` Right 248
-      encodeKey (C.replicate 187 ' ') `shouldSatisfy` isLeft
+      encodeKey (C.replicate 187 ' ') `shouldBe` Left (InvalidKey "encoded key exceeds 250 bytes")
 
     prop "round-trips every key it accepts" $
       forAll keyGen $ \key -> case encodeKey key of
@@ -120,13 +120,13 @@ main = hspec $ do
 
     it "rejects over-long keys without contacting the server" $
       withClient [MR "VA 3 f2 c7\r\nfoo\r\n"] $ \client -> do
-        Client.get client (C.replicate 251 'a') `shouldThrow` isKeyTooLong
+        Client.get client (C.replicate 251 'a') `shouldThrow` isInvalidKey
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
 
     it "rejects unsafe stats keys before sending them" $ do
       client <- Client.newClient [Client.def] Client.def
       Client.stats client (Just "items\r\nset injected 0 0 1\r\nx")
-        `shouldThrow` isKeyTooLong
+        `shouldThrow` isInvalidArgument
 
     it "encodes all core request forms" $ do
       getRequest (wire "key") `shouldBe` "mg key v f c\r\n"
@@ -481,7 +481,8 @@ main = hspec $ do
             [ NoError, ErrKeyNotFound, ErrKeyExists, ErrValueTooLarge
             , ErrItemNotStored, ErrValueNonNumeric, ErrOutOfMemory, TextAuthFail ] ++
           map ClientError
-            [ NoServersReady, Timeout, InvalidAuthentication detail, KeyTooLong detail ] ++
+            [ NoServersReady, Timeout, InvalidAuthentication detail, InvalidKey detail
+            , InvalidArgument detail ] ++
           map (ProtocolError . ($ detail))
             [ UnknownPkt, UnknownOp, UnknownStatus, BadLength, UnexpectedResponse
             , E.ServerError, E.BadCommand, UnexpectedEOF ]
@@ -496,8 +497,10 @@ main = hspec $ do
         `shouldBe` "memcached operation failed: key not found"
       displayException (ClientError NoServersReady)
         `shouldBe` "memcache client error: no servers ready"
-      displayException (ClientError (KeyTooLong "empty key"))
-        `shouldBe` "memcache client error: invalid key or argument: empty key"
+      displayException (ClientError (InvalidKey "empty key"))
+        `shouldBe` "memcache client error: invalid key: empty key"
+      displayException (ClientError (InvalidArgument "stats argument"))
+        `shouldBe` "memcache client error: invalid argument: stats argument"
       displayException (ProtocolError (UnknownStatus "XX"))
         `shouldBe` "memcached protocol error: unknown response code: XX"
 
@@ -804,8 +807,8 @@ main = hspec $ do
     it "checks every key before sending anything" $
       withServerAndClient [MR "HD c1 O0\r\n", MR "MN\r\n"] $ \server client -> do
         Client.setMany client [("key", "v", 0, 0), (C.replicate 251 'a', "v", 0, 0)]
-          `shouldThrow` isKeyTooLong
-        Client.setMany client [("key", "v", 0, 0), ("", "v", 0, 0)] `shouldThrow` isKeyTooLong
+          `shouldThrow` isInvalidKey
+        Client.setMany client [("key", "v", 0, 0), ("", "v", 0, 0)] `shouldThrow` isInvalidKey
         mockRequests server `shouldReturn` []
 
     it "sends nothing for an empty list" $
@@ -894,8 +897,8 @@ main = hspec $ do
 
     it "checks every key before sending anything" $
       withServerAndClient [MR "HD O0\r\n", MR "MN\r\n"] $ \server client -> do
-        Client.deleteMany client ["key", C.replicate 251 'a'] `shouldThrow` isKeyTooLong
-        Client.deleteMany client ["key", ""] `shouldThrow` isKeyTooLong
+        Client.deleteMany client ["key", C.replicate 251 'a'] `shouldThrow` isInvalidKey
+        Client.deleteMany client ["key", ""] `shouldThrow` isInvalidKey
         mockRequests server `shouldReturn` []
 
     it "sends nothing for an empty list" $
@@ -4325,8 +4328,10 @@ main = hspec $ do
       _ <- forkIO $ N.sendAll right bytes
       recvResponse connection
     wire key = either (error . show) id (encodeKey key)
-    isKeyTooLong (ClientError (KeyTooLong _)) = True
-    isKeyTooLong _ = False
+    isInvalidKey (ClientError (InvalidKey _)) = True
+    isInvalidKey _ = False
+    isInvalidArgument (ClientError (InvalidArgument _)) = True
+    isInvalidArgument _ = False
     isInvalidAuthentication (ClientError (InvalidAuthentication _)) = True
     isInvalidAuthentication _ = False
     isServerError (ProtocolError (E.ServerError _)) = True

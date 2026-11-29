@@ -78,9 +78,12 @@ data ClientError
     -- forbidden delimiter, or the server is not in auth-file mode, as it
     -- answered the @version@ request sent before them with @VERSION@.
     | InvalidAuthentication String
-    -- | A key or stats argument was rejected before being sent: it is empty,
-    -- too long, or contains forbidden bytes.
-    | KeyTooLong String
+    -- | A key was rejected before being sent: it is empty, or longer than 250
+    -- bytes as given or once encoded.
+    | InvalidKey String
+    -- | A 'Database.Memcache.Client.stats' argument was rejected before being
+    -- sent: it is empty, longer than 250 bytes, or contains control bytes.
+    | InvalidArgument String
     deriving (Eq, Show)
 
 -- | Errors related to Memcached protocol and bytes on the wire.
@@ -137,7 +140,8 @@ describeClientError e = case e of
     NoServersReady          -> "no servers ready"
     Timeout                 -> "request timed out"
     InvalidAuthentication m -> "invalid authentication" `withDetail` m
-    KeyTooLong m            -> "invalid key or argument" `withDetail` m
+    InvalidKey m            -> "invalid key" `withDetail` m
+    InvalidArgument m       -> "invalid argument" `withDetail` m
 
 -- The library throws 'UnknownPkt' with no detail for an empty response line.
 describeProtocolError :: ProtocolError -> String
