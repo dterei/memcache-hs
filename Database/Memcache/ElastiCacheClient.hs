@@ -172,8 +172,9 @@ newtype ConfigurationEndpoint
 -- connections are closed, and a refresh in progress is abandoned, closing its
 -- connection to the endpoint. The thread also stops once the client has been
 -- garbage collected, as it doesn't keep the client reachable: at the end of
--- the interval it is waiting out, or, for a refresh in progress, without
--- replacing the servers.
+-- the interval it is waiting out, or, if a refresh is in progress, without
+-- replacing the servers: when that refresh would replace them, or else at the
+-- end of the next interval.
 --
 -- Discovery connects to the configuration endpoint like any other server, so
 -- it fails for a cluster running a memcached older than 1.6.10, having sent

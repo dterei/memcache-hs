@@ -3557,6 +3557,23 @@ main = hspec $ do
         length <$> Cluster.getServers client `shouldReturn` 1
         filter (/= [mockServerSpec cfg]) <$> made `shouldReturn` [[mockServerSpec a]]
 
+    -- The version applied last can be a refresh's as well as the first
+    -- discovery's. The refresh at version 3 applies a and b, so the one at
+    -- version 2 after it is older, though newer than the first discovery's:
+    -- had the thread kept version 1 after applying 3, it would have rolled
+    -- the servers back to a alone.
+    it "compares a refresh's configuration version with that of one a refresh applied" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshTo "3" [a, b] ++ refreshTo "2" [a] ++ noReplies) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        client <- EC.newClient opts tenMs (endpoint cfg)
+        start
+        -- The refresh after the one at version 2 has sent its request, so
+        -- that one has been handled.
+        waitFor 11 (length <$> mockRequests cfg) `shouldReturn` 11
+        length <$> Cluster.getServers client `shouldReturn` 2
+
     -- A refresh runs with asynchronous exceptions unmasked even when the
     -- client is made inside mask_, as in a bracket's acquire, so that its
     -- time limit can interrupt it while it computes, not only where it
@@ -3743,6 +3760,24 @@ main = hspec $ do
         waitFor True (performMajorGC >> threadDelay 10000 >> threadEnded thread) `shouldReturn` True
         -- Each connection to the endpoint got three requests, and the client
         -- closed every one.
+        connections <- (`div` 3) . length <$> mockRequests cfg
+        waitFor connections (mockClosed cfg) `shouldReturn` connections
+
+    -- The same when every refresh is ignored, as for a cluster that doesn't
+    -- change: after a refresh that applies nothing, the thread still waits
+    -- out the interval and checks that the client is reachable before the
+    -- next, rather than refreshing again at once.
+    it "stops refreshing once the client is garbage collected, when every refresh is ignored" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (cycle (refreshTo "1" [a])) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        (recording, refreshThreads) <- recordingThreads opts
+        client <- EC.newClient recording tenMs (endpoint cfg)
+        start
+        waitFor True ((>= 9) . length <$> mockRequests cfg) `shouldReturn` True
+        keepReachable client
+        [thread] <- refreshThreads
+        waitFor True (performMajorGC >> threadDelay 10000 >> threadEnded thread) `shouldReturn` True
         connections <- (`div` 3) . length <$> mockRequests cfg
         waitFor connections (mockClosed cfg) `shouldReturn` connections
 
