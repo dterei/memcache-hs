@@ -24,11 +24,12 @@ import           Data.ByteString.Unsafe    (unsafePackMallocCStringLen)
 import           Data.Char                 (isAscii, isPrint)
 import qualified Network.Socket            as N
 import qualified Network.Socket.ByteString as N
-import           Control.Concurrent        (MVar, forkIO, getNumCapabilities, killThread,
-                                            myThreadId, newEmptyMVar, putMVar, readMVar,
-                                            takeMVar, threadDelay, tryPutMVar, yield)
-import           Control.Exception         (MaskingState (..), bracket, displayException, finally,
-                                            getMaskingState, mask_, try)
+import           Control.Concurrent        (MVar, ThreadId, forkIO, getNumCapabilities,
+                                            killThread, myThreadId, newEmptyMVar, putMVar,
+                                            readMVar, takeMVar, threadDelay, tryPutMVar, yield)
+import           Control.Exception         (MaskingState (..), SomeException, bracket,
+                                            displayException, finally, getMaskingState, mask_,
+                                            try, uninterruptibleMask_)
 import           Control.Monad             (forM_, forever, replicateM_, unless, void, when,
                                             (>=>))
 import           Data.Either               (isLeft, isRight)
@@ -40,6 +41,7 @@ import           Foreign.Marshal.Alloc     (mallocBytes)
 import           GHC.Clock                 (getMonotonicTime)
 import           GHC.Conc                  (ThreadStatus (..), threadStatus)
 import           System.IO.Error           (isDoesNotExistError)
+import           System.Mem                (performMajorGC)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
                                             asyncThreadId, cancel, mapConcurrently, wait)
@@ -3485,6 +3487,170 @@ main = hspec $ do
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
         readIORef states `shouldReturn` [Unmasked, Unmasked]
 
+    -- After the first refresh, the endpoint stops answering, so the second
+    -- refresh waits for a reply, for up to 10 s. quit stops the refresh
+    -- thread: that refresh is abandoned, closing its connection, and no
+    -- refresh follows it.
+    it "stops refreshing when the client is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a] ++ noReplies) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        (recording, refreshThreads) <- recordingThreads opts
+        client <- EC.newClient recording tenMs (endpoint cfg)
+        start
+        -- The second refresh has asked for the version. Each refresh
+        -- connects to the endpoint afresh, and each new connection first
+        -- checks its version.
+        waitFor 8 (length <$> mockRequests cfg) `shouldReturn` 8
+        Client.quit client
+        [thread] <- refreshThreads
+        waitFor True (threadEnded thread) `shouldReturn` True
+        -- The first discovery's connection, the first refresh's, and the
+        -- waiting refresh's.
+        waitFor 3 (mockClosed cfg) `shouldReturn` 3
+        -- Ten intervals later, no refresh has followed.
+        threadDelay 100000
+        length <$> mockRequests cfg `shouldReturn` 8
+
+    -- The first refresh lists b, and making b's server waits until the test
+    -- lets it go on, with the refresh's connection to the endpoint back in
+    -- its pool. The client is quit meanwhile. The refresh is abandoned,
+    -- closing that connection, and the servers stay as they were: no refresh
+    -- may replace them once quit has closed their connections.
+    it "abandons a refresh in progress when the client is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        kept <- newIORef []
+        let holdB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $ readMVar held
+              servers <- Client.optsServerSpecsToServers Client.def serverOptions specs
+              atomicModifyIORef' kept (\earlier -> (servers ++ earlier, ()))
+              return servers
+            holding = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+        withDiscovery holding $ \opts start made -> do
+          client <- EC.newClient opts tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          Client.quit client
+          -- The first discovery's connection, and the refresh's.
+          waitFor 2 (mockClosed cfg) `shouldReturn` 2
+          putMVar held ()
+          threadDelay 100000
+          length <$> Cluster.getServers client `shouldReturn` 1
+          -- Checked last, so that every server made, the refresh thread's
+          -- server for the endpoint among them, stays reachable until now,
+          -- and the garbage collector can't close the refresh's connection in
+          -- place of the client.
+          length <$> readIORef kept `shouldReturn` 3
+
+    -- The first refresh lists b, and making b's server waits, catching every
+    -- exception, as code that catches SomeException does. So it swallows the
+    -- kill that quit sends, and the refresh goes on to the swap. The flag
+    -- that quit sets keeps the refresh from replacing the servers, and the
+    -- thread ends.
+    it "replaces no servers after quit when the server constructor catches the kill" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        let catchB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $
+                void (try (readMVar held) :: IO (Either SomeException ()))
+              Client.optsServerSpecsToServers Client.def serverOptions specs
+            catching = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = catchB }
+        withDiscovery catching $ \opts start made -> do
+          (recording, refreshThreads) <- recordingThreads opts
+          client <- EC.newClient recording tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          [thread] <- refreshThreads
+          -- Quit once the refresh waits to make b's server, so that the kill
+          -- reaches it there.
+          waitUntilThreadBlocked thread
+          Client.quit client
+          waitFor True (threadEnded thread) `shouldReturn` True
+          length <$> Cluster.getServers client `shouldReturn` 1
+
+    -- Making b's server waits with asynchronous exceptions masked
+    -- uninterruptibly, so that the refresh thread can't be interrupted, as
+    -- while it looks the endpoint's name up, and the client is quit
+    -- meanwhile. quit returns at once all the same, and the kill lands once
+    -- the wait is over. If the thread that sends the kill runs late, the
+    -- refresh reaches the swap first, and the flag stops the swap. Either
+    -- way, the refresh replaces no servers, and its connection is closed.
+    it "returns from quit at once while the refresh thread can't be interrupted" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        let holdB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $ uninterruptibleMask_ (readMVar held)
+              Client.optsServerSpecsToServers Client.def serverOptions specs
+            holding = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+        withDiscovery holding $ \opts start made -> do
+          (recording, refreshThreads) <- recordingThreads opts
+          client <- EC.newClient recording tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          [thread] <- refreshThreads
+          waitUntilThreadBlocked thread
+          -- A quit that waited for the thread would wait until b's server
+          -- could be made: let that happen after 3 s, so that such a quit
+          -- fails the test rather than hangs it.
+          release <- forkIO $ threadDelay 3000000 >> void (tryPutMVar held ())
+          timeout 1000000 (Client.quit client) `shouldReturn` Just ()
+          void (tryPutMVar held ())
+          killThread release
+          waitFor True (threadEnded thread) `shouldReturn` True
+          -- The first discovery's connection, and the refresh's.
+          waitFor 2 (mockClosed cfg) `shouldReturn` 2
+          length <$> Cluster.getServers client `shouldReturn` 1
+
+    -- A cluster made from the client by setServers has servers of its own,
+    -- which the refresh thread doesn't replace, so quitting it leaves the
+    -- thread refreshing the client's servers.
+    it "keeps refreshing when a cluster made from the client by setServers is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (cycle (refreshTo [a])) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        client <- EC.newClient opts tenMs (endpoint cfg)
+        other <- Cluster.setServers client . Right <$> Cluster.getServers client
+        start
+        waitFor True ((>= 6) . length <$> mockRequests cfg) `shouldReturn` True
+        Client.quit other
+        -- Two more refreshes, each with three requests on a connection of its
+        -- own.
+        requests <- length <$> mockRequests cfg
+        waitFor True ((>= requests + 6) . length <$> mockRequests cfg) `shouldReturn` True
+        keepReachable client
+
+    -- The refresh thread doesn't keep the client reachable, so it stops once
+    -- the client has been garbage collected, leaving no connection to the
+    -- endpoint open. Every refresh here works, and the client is used until
+    -- the thread has refreshed twice.
+    it "stops refreshing once the client is garbage collected" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (cycle (refreshTo [a])) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        (recording, refreshThreads) <- recordingThreads opts
+        client <- EC.newClient recording tenMs (endpoint cfg)
+        start
+        waitFor True ((>= 9) . length <$> mockRequests cfg) `shouldReturn` True
+        keepReachable client
+        [thread] <- refreshThreads
+        -- A collection while the thread swaps in servers finds the client
+        -- reachable, so collect until the thread has ended.
+        waitFor True (performMajorGC >> threadDelay 10000 >> threadEnded thread) `shouldReturn` True
+        -- Each connection to the endpoint got three requests, and the client
+        -- closed every one.
+        connections <- (`div` 3) . length <$> mockRequests cfg
+        waitFor connections (mockClosed cfg) `shouldReturn` connections
+
     it "keeps the connections of nodes still listed" $
       withMockMemcached supportedVersion [MR "OK\r\n", MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
@@ -3547,6 +3713,10 @@ main = hspec $ do
         -- The flush isn't interrupted: it gets a's reply.
         wait flushing
         waitFor 1 (mockClosed a) `shouldReturn` 1
+        -- The refresh thread stops once the client has been garbage
+        -- collected, so keep the client reachable until the refreshes are
+        -- done.
+        keepReachable client
 
     -- The endpoint's name leads to one of the nodes, so once ElastiCache
     -- replaces that node, a connection to the endpoint made before then may
@@ -3570,6 +3740,10 @@ main = hspec $ do
         -- The client closed the connections of both refreshes once they were
         -- done, rather than leave them open.
         waitFor 2 (mockClosed cfg) `shouldReturn` 2
+        -- The refresh thread stops once the client has been garbage
+        -- collected, so keep the client reachable until the refreshes are
+        -- done.
+        keepReachable client
 
     -- Making b's server fails, so the first refresh fails after it has read
     -- the endpoint's reply, with the connection back in the pool. The
@@ -3881,11 +4055,23 @@ main = hspec $ do
       [MR "VERSION 1.6.12\r\n", MR ("CONFIG cluster 0 " <> nodeListAt ip nodes <> "END\r\n")]
     -- What the endpoint does once a test's script is done: it reads requests
     -- and never answers. A mock that stopped listening instead would give
-    -- its port back while the refresh thread, which runs until the test
+    -- its port back while the refresh thread, which can run until the test
     -- ends, still connects to it every interval. Another process running
     -- the tests could then get that port for a mock of its own, and the
     -- thread would take that mock's replies.
     noReplies = repeat Noop
+    -- Options whose server constructor records each thread but the caller's
+    -- that calls it, as the refresh thread does when it starts, and an
+    -- action that lists those threads.
+    recordingThreads opts = do
+      me <- myThreadId
+      threads <- newIORef []
+      let recording serverOptions specs = do
+            thread <- myThreadId
+            when (thread /= me) $ atomicModifyIORef' threads (\earlier -> (thread : earlier, ()))
+            Client.optsServerSpecsToServers opts serverOptions specs
+      return (opts { Client.optsServerSpecsToServers = recording }, nub <$> readIORef threads)
+    threadEnded thread = (`elem` [ThreadFinished, ThreadDied]) <$> threadStatus thread
 
 -- | Run an action with a client connected to a fresh mock server, which
 -- reports 'supportedVersion' to each connection's version check.
@@ -3915,7 +4101,8 @@ versionRefused _ _ = False
 
 -- | Use the client, so it stays reachable until this point: otherwise the
 -- pool's finalizers could close its connections while a test is checking that
--- 'Client.quit' closed them.
+-- 'Client.quit' closed them, and an ElastiCache client's refresh thread could
+-- stop before the refreshes a test waits for.
 keepReachable :: Client.Client -> IO ()
 keepReachable = Cluster.getServers >=> mapM_ (readIORef . Server.failed)
 
@@ -4011,9 +4198,12 @@ waitFor expected action = do
 -- discovery thread back, when that thread starts and whenever it adds a node,
 -- until the test runs the action it is passed. The test is also passed an
 -- action that lists the specs given to each call of the constructor, oldest
--- first. The thread is killed when the test ends, as nothing else stops it,
--- if it has called the constructor by then, and a test that passed then
--- checks that the thread has ended.
+-- first. The thread is killed when the test ends, if it has called the
+-- constructor by then, and a test that passed then checks that the thread
+-- has ended. 'Client.quit' stops the thread too, and so does a garbage
+-- collection once the client is unreachable, so a test that waits for
+-- refreshes must keep its client reachable until they are done, as with
+-- 'keepReachable'.
 withDiscovery
   :: Client.Options -> (Client.Options -> IO () -> IO [[ServerSpec]] -> IO a) -> IO a
 withDiscovery opts test = do
@@ -4110,10 +4300,14 @@ fillPool s n = do
 -- | Wait until the thread is blocked, as when it waits for the pool. A thread
 -- that ends instead fails the test rather than hanging it.
 waitUntilBlocked :: Async a -> IO ()
-waitUntilBlocked thread = do
-  status <- threadStatus (asyncThreadId thread)
+waitUntilBlocked = waitUntilThreadBlocked . asyncThreadId
+
+-- | 'waitUntilBlocked' for a thread given by its 'ThreadId'.
+waitUntilThreadBlocked :: ThreadId -> IO ()
+waitUntilThreadBlocked thread = do
+  status <- threadStatus thread
   case status of
-    ThreadRunning -> threadDelay 1000 >> waitUntilBlocked thread
+    ThreadRunning -> threadDelay 1000 >> waitUntilThreadBlocked thread
     ThreadBlocked _ -> return ()
     _ -> expectationFailure "the thread ended without blocking"
 

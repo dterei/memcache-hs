@@ -177,6 +177,7 @@ import           Database.Memcache.Errors
 import           Database.Memcache.Server
 import           Database.Memcache.Socket
 import           Database.Memcache.Types
+import           Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 
 import           Control.Exception         (uninterruptibleMask_)
 import           Control.Monad             (foldM, forM_, when)
@@ -231,8 +232,18 @@ newClient scs = newCluster $ if null scs then [defaultServerSpec] else scs
 -- Like 'closeAll', it can't be cut short by an asynchronous exception: one
 -- that arrives while it closes connections is delivered once every server's
 -- idle connections are closed.
+--
+-- For a client made by "Database.Memcache.ElastiCacheClient"'s @newClient@,
+-- 'quit' first stops the thread that refreshes the client's servers, for good,
+-- so that no refresh replaces them once their connections are closed. A
+-- refresh in progress is abandoned, and its connection to the configuration
+-- endpoint closed. 'quit' doesn't wait for the thread to end, as the thread
+-- can't be interrupted while it looks up the endpoint's name. If the client is
+-- used after 'quit', it keeps the servers it had.
 quit :: Client -> IO ()
-quit c = getServers c >>= uninterruptibleMask_ . mapM_ closeAll
+quit c = do
+  cStopRefresh c
+  getServers c >>= uninterruptibleMask_ . mapM_ closeAll
 
 -- | Create a client with 'newClient', run an action with it, and close the
 -- client's connections with 'quit' when the action returns or throws.
