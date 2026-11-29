@@ -192,10 +192,14 @@ data Options = Options {
         -- A @SERVER_ERROR@ reply whose text names no status, such as
         -- memcached's proxy sends when a backend fails, is a failed attempt,
         -- as a timeout or a network error is: it closes the server's idle
-        -- connections, and counts towards marking the server down. Other
-        -- error replies are answers, thrown at once without counting against
-        -- the server: @ERROR@, @CLIENT_ERROR@, and a @SERVER_ERROR@ whose text
-        -- names a status, such as running out of memory.
+        -- connections, and counts towards marking the server down. So is the
+        -- @ERROR Too many open connections@ that memcached sends to a new
+        -- connection, and then closes it, when it is at its connection limit
+        -- (@-c@); the client reads it while authenticating or checking the
+        -- server's version. Other error replies are answers, thrown at once
+        -- without counting against the server: any other @ERROR@,
+        -- @CLIENT_ERROR@, and a @SERVER_ERROR@ whose text names a status,
+        -- such as running out of memory.
         --
         -- A request that mustn't be sent twice is retried only after a
         -- failure before any of it was sent: while waiting for a free
@@ -530,9 +534,10 @@ instance Exception OutOfStep
 -- 'ServerError', or an 'OpError' when their text names a status, such as
 -- 'ErrValueTooLarge'. Each is an answer, thrown at once, except 'ServerError':
 -- a @SERVER_ERROR@ whose text names no status is a server failure, as a
--- timeout is. Any other reply is returned, and the connection goes back to
--- the pool, so a reply the request cannot get leaves it out of step;
--- 'keyedOpExpecting' rejects such a reply.
+-- timeout is. So is memcached's @ERROR Too many open connections@, which
+-- throws 'ServerError' too (see 'optsServerRetries'). Any other reply is
+-- returned, and the connection goes back to the pool, so a reply the request
+-- cannot get leaves it out of step; 'keyedOpExpecting' rejects such a reply.
 --
 -- After a failure the request is sent again, even if the server may have
 -- carried it out (see 'optsServerRetries'), so use it only for requests that
@@ -871,8 +876,10 @@ instance Exception WaitedForSlot
 -- server failure: retrying it will fail identically and must not count towards
 -- marking the server dead. That includes the 'UnknownOp' a new connection
 -- throws when it refuses the server's version: a retry would find the same
--- version. Nor is a reply out of step retried or counted: the server has the
--- request, and may have carried it out.
+-- version. memcached's @ERROR Too many open connections@ is no answer, though:
+-- it throws 'ServerError', as the server may take a connection later. Nor is
+-- a reply out of step retried or counted: the server has the request, and may
+-- have carried it out.
 clientFault :: SomeException -> Bool
 clientFault err = case fromException err of
     Just (ProtocolError BadCommand{}) -> True

@@ -43,6 +43,9 @@ data MockResponse
     = MR B.ByteString
     -- | Close the client connection instead of replying.
     | CloseConnection
+    -- | Reply with these bytes, then close the connection, as memcached does
+    -- to a new connection when it is at its connection limit.
+    | ReplyThenClose B.ByteString
     -- | Wait this many milliseconds, then take the given action.
     | DelayMS Int MockResponse
     -- | Read the request but send nothing back.
@@ -330,6 +333,7 @@ serveConnection greeting client remaining received closed =
       MR bytes      -> N.sendAll client bytes >> return True
       DelayMS ms r' -> threadDelay (ms * 1000) >> respond r'
       CloseConnection -> return False
+      ReplyThenClose bytes -> N.sendAll client bytes >> return False
       Repeat bytes  -> forever (N.sendAll client bytes)
       -- The connection is closed here, so that the MVar is filled only once
       -- it is closed. Closing it again, as serveConnection does, does

@@ -267,11 +267,16 @@ minimumVersion = (1, 6, 10)
 --
 -- An error reply, such as @CLIENT_ERROR unauthenticated@ from a server in
 -- auth-file mode when no credentials are set, throws what it throws as the
--- reply to any request. Any other reply that isn't @VERSION@ and a version of
--- at least @minimumVersion@ throws v'ProtocolError' 'UnknownOp', quoting the
--- reply and naming the minimum. Retries treat that as a client fault, like a
--- rejected command: the server's version won't change on a retry, so the
--- operation fails at once and the server isn't marked as failed.
+-- reply to any request. So the @ERROR Too many open connections@ that
+-- memcached sends to a new connection, and then closes it, when it is at its
+-- connection limit throws 'ServerError', a server failure: the operation is
+-- retried, and the server is marked as failed if every attempt gets it. With
+-- credentials, 'authenticate' reads that line first, and throws the same.
+-- Any other reply that isn't @VERSION@ and a version of at least
+-- @minimumVersion@ throws v'ProtocolError' 'UnknownOp', quoting the reply and
+-- naming the minimum. Retries treat that as a client fault, like a rejected
+-- command: the server's version won't change on a retry, so the operation
+-- fails at once and the server isn't marked as failed.
 checkVersion :: Connection -> IO ()
 checkVersion connection = do
     sendRaw connection versionRequest

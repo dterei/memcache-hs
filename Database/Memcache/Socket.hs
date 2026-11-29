@@ -175,7 +175,18 @@ recvResponse s = do
     splitTokens line =
       filter (not . B.null) (C.split ' ' (fromMaybe line (B.stripSuffix "\r" line)))
 
--- | Convert a response code and tokens to the corresponding status.
+-- | Convert a response code and tokens to the corresponding status, or throw
+-- for an error reply. @SERVER_ERROR@ and @CLIENT_ERROR@ throw an 'OpError'
+-- when their text names a status, such as 'ErrValueTooLarge', and otherwise
+-- 'ServerError' and 'BadCommand', with the text as the message. @ERROR@,
+-- which memcached sends for a command it doesn't know, throws 'UnknownOp',
+-- with the whole line as the message, such as @\"ERROR\"@. The exception is
+-- @ERROR Too many open connections@, which memcached sends to a new
+-- connection, and then closes it, when it is at its connection limit
+-- (@-c@): it throws 'ServerError', with the text after @ERROR@ as the
+-- message, so that "Database.Memcache.Cluster" counts it against the server,
+-- as it does a refused connection. Any other code this doesn't know throws
+-- 'UnknownStatus'.
 responseStatus :: Response -> IO Status
 responseStatus (Response code tokens _) = case code of
   "VA"           -> return NoError
@@ -193,10 +204,18 @@ responseStatus (Response code tokens _) = case code of
   "MN"           -> return NoError
   "SERVER_ERROR" -> serverFailure
   "CLIENT_ERROR" -> clientFailure
-  "ERROR"        -> throwIO $ ProtocolError UnknownOp { protocolError = "ERROR" }
+  "ERROR"
+    | message == connectionLimit -> throwIO $ ProtocolError ServerError { protocolError = message }
+    | otherwise -> throwIO $ ProtocolError UnknownOp { protocolError = line }
   _              -> throwIO $ ProtocolError UnknownStatus { protocolError = C.unpack code }
   where
     message = C.unpack $ C.unwords tokens
+    line = C.unpack $ C.unwords (code : tokens)
+
+    -- What memcached sends after ERROR at its connection limit. It is
+    -- matched exactly, as other servers may send text after ERROR for a
+    -- command they don't know.
+    connectionLimit = "Too many open connections"
 
     -- Meta Text reports these as free-form error text where the binary
     -- protocol had dedicated status codes; match them back so callers keep

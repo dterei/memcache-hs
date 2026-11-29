@@ -269,6 +269,19 @@ main = hspec $ do
       (recvResponseFrom "XX\r\n" >>= responseStatus) `shouldThrow` isUnknownStatus
       recvResponseFrom "\r\n" `shouldThrow` isUnknownPkt
 
+    -- memcached sends this line to a new connection, and then closes it, when
+    -- it is at its connection limit. Only that exact text is a server failure:
+    -- another server may send text after ERROR for a command it doesn't know,
+    -- which stays a rejected command, with the line kept.
+    it "maps memcached's ERROR at its connection limit to a server error, and keeps other ERROR lines" $ do
+      (recvResponseFrom "ERROR Too many open connections\r\n" >>= responseStatus)
+        `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+      forM_
+        [ "ERROR", "ERROR unknown command", "ERROR too many open connections"
+        , "ERROR Too many open connections now", "ERROR Too many" ] $ \line ->
+        (recvResponseFrom (line <> "\r\n") >>= responseStatus)
+          `shouldThrow` (== ProtocolError (UnknownOp (C.unpack line)))
+
     -- Byte 0xa0 is part of many UTF-8 characters, such as the Cyrillic Er
     -- (D0 A0) here.
     it "splits response lines on spaces only" $ do
@@ -467,6 +480,12 @@ main = hspec $ do
       withClient [MR "CLIENT_ERROR \ESC]0;owned\a bad data chunk\r\n"] $ \client ->
         Client.get client "key" `shouldThrow` displays
           "memcached protocol error: command rejected by server: \\ESC]0;owned\\a bad data chunk"
+
+    it "describes ERROR replies with their text" $ do
+      (recvResponseFrom "ERROR Too many open connections\r\n" >>= responseStatus)
+        `shouldThrow` displays "memcached protocol error: server error: Too many open connections"
+      (recvResponseFrom "ERROR unknown command\r\n" >>= responseStatus)
+        `shouldThrow` displays "memcached protocol error: command not recognized by server: ERROR unknown command"
 
     it "escapes bytes outside ASCII" $
       displayException (ProtocolError (E.ServerError "caf\233 \195\169"))
@@ -2324,6 +2343,27 @@ main = hspec $ do
         _ <- forkIO $ N.sendAll right "VERSION 1.6\r\n"
         Auth.authenticate connection (Auth.Auth "user" "pass") `shouldThrow` isInvalidAuthentication
 
+    -- Only VERSION shows that the server isn't in auth-file mode. memcached
+    -- at its connection limit answers the probe with its ERROR line, and that
+    -- must stay a server failure. An error reply throws as it would for any
+    -- request, and any other reply, even with a code that responseStatus
+    -- doesn't know, throws UnknownOp quoting it, as in the version check.
+    -- None sends the credentials.
+    forM_
+      [ ("ERROR Too many open connections", ProtocolError (E.ServerError "Too many open connections"))
+      , ("ERROR", ProtocolError (UnknownOp "ERROR"))
+      , ("SERVER_ERROR backend failure", ProtocolError (E.ServerError "backend failure"))
+      , ("HD", ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"HD\""))
+      , ("XX 1", ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"XX 1\"")) ] $
+      \(reply, err) ->
+        it ("throws for the probe's reply " <> show reply <> ", without sending the credentials") $
+          bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, right) -> do
+            connection <- newConnection left
+            _ <- forkIO $ N.sendAll right (reply <> "\r\n")
+            Auth.authenticate connection (Auth.Auth "user" "pass") `shouldThrow` (== err)
+            N.shutdown left N.ShutdownSend
+            recvExactly right 1024 `shouldReturn` "version\r\n"
+
     it "rejects credentials containing delimiters before contacting the server" $
       bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, _) -> do
         connection <- newConnection left
@@ -2362,6 +2402,48 @@ main = hspec $ do
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
         mockRequests server `shouldReturn`
           authRequests ++ authRequests ++ ["version\r\n", "mg key v f c\r\n"]
+
+    -- memcached at its connection limit answers every new connection with
+    -- its ERROR line, and closes it, so with credentials the probe gets the
+    -- line. That is a server failure, not a server outside auth-file mode:
+    -- the get is retried on a new connection, which authenticates as usual.
+    it "retries when memcached at its connection limit answers the probe" $
+      withMockServer ([atLimit] ++ authExchange ++ [supported, MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
+        mockRequests server `shouldReturn` ["version\r\n"] ++ authRequests ++ ["version\r\n", "mg key v f c\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
+    -- The reply left over is for credentials that must never be sent.
+    it "marks the server dead once memcached at its connection limit answers every probe" $
+      withMockServer [atLimit, atLimit, MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+        mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- A server that doesn't know version would refuse it once authenticated,
+    -- too: a rejected command, not a server failure.
+    it "throws an ERROR reply to the probe as it would for any request" $
+      withMockServer [MR "ERROR\r\n", MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldThrow` (== ProtocolError (UnknownOp "ERROR"))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
+    -- Without credentials, the version check refuses the same reply, and
+    -- neither retries nor marks the server dead: a retry would get it again.
+    it "refuses a server that answers the probe with neither an error nor VERSION, as the version check does" $
+      withMockServer [MR "HD\r\n", MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key"
+          `shouldThrow` (== ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"HD\""))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
 
   -- Older servers don't read the data block of the meta set this client
   -- sends, so they run the value's bytes as commands. The client must not
@@ -2423,6 +2505,15 @@ main = hspec $ do
         Client.set client "key" "value" 0 0 `shouldThrow` (== ProtocolError (UnknownOp "ERROR"))
         mockRequests server `shouldReturn` ["version\r\n"]
 
+    it "keeps the text of an ERROR reply to version, and neither retries it nor marks the server dead" $
+      withMockServer [MR "ERROR unknown command\r\n", MR "HD c1\r\n"] $ \server -> do
+        client <- Client.newClient [mockServerSpec server] Client.def
+        Client.set client "key" "value" 0 0
+          `shouldThrow` (== ProtocolError (UnknownOp "ERROR unknown command"))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
     -- A SERVER_ERROR whose text names no status is a server failure, as for
     -- any request: the operation is retried, on a new connection that asks
     -- for the version again, and once every attempt has failed, the server
@@ -2436,6 +2527,29 @@ main = hspec $ do
           mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
           [s] <- toList <$> Cluster.getServers client
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- memcached at its connection limit answers a new connection with its
+    -- ERROR line and closes it. That is a server failure, as a refused
+    -- connection is, and nothing has been sent yet, so the operation is
+    -- retried, even an increment, which is sent once.
+    forM_ [("a get", getOnce, "mg key v f c\r\n"), ("an increment", incrementOnce, "ma key D1 MI v c N0 J0\r\n")] $
+      \(name, (run, reply), request) ->
+        it ("retries " <> name <> " when memcached at its connection limit answers version") $
+          withMockServer [atLimit, supported, MR reply] $ \server -> do
+            client <- Client.newClient [mockServerSpec server] fastFailover
+            run client
+            mockRequests server `shouldReturn` ["version\r\n", "version\r\n", request]
+            [s] <- toList <$> Cluster.getServers client
+            readIORef (Server.failed s) `shouldReturn` 0
+
+    it "marks the server dead once memcached at its connection limit answers every attempt" $
+      withMockServer [atLimit, atLimit, MR "HD c1\r\n"] $ \server -> do
+        client <- Client.newClient [mockServerSpec server] fastFailover
+        Client.set client "key" "value" 0 0
+          `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+        mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
 
     -- stats closes the connection it reads a reply from, so each stats opens
     -- a new connection, which checks the version like any other. Here the
@@ -2726,6 +2840,20 @@ main = hspec $ do
         -- uses up its retries and marks it dead...
         Client.get client "key" `shouldThrow` isUnexpectedEOF
         -- ...so the same key is now served by the other server.
+        second <- Client.get client "key"
+        map (fmap fst3) [first, second] `shouldSatisfy` (`elem` [[Just "A", Just "B"], [Just "B", Just "A"]])
+
+    -- Each server serves one get, then answers new connections as memcached
+    -- does once it is at its connection limit.
+    it "fails over from a server at its connection limit" $
+      withMockServer [supported, MR "VA 1 f0 c1\r\nA\r\n", atLimit, atLimit] $ \a ->
+      withMockServer [supported, MR "VA 1 f0 c1\r\nB\r\n", atLimit, atLimit] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] fastFailover
+        first <- Client.get client "key"
+        -- Close the connection the get left in the pool, so that the next
+        -- get to that server opens a new one.
+        Client.quit client
+        Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
         second <- Client.get client "key"
         map (fmap fst3) [first, second] `shouldSatisfy` (`elem` [[Just "A", Just "B"], [Just "B", Just "A"]])
 
@@ -3935,6 +4063,12 @@ main = hspec $ do
     authRequests = ["version\r\n", "set auth 0 0 9\r\nuser pass\r\n"]
     withCredentials server = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
     supported = MR ("VERSION " <> supportedVersion <> "\r\n")
+    -- memcached at its connection limit sends a new connection this line and
+    -- closes it, without waiting for a request. The mock waits for the
+    -- client's first request, the version check or the auth probe, so that
+    -- the client never writes to a connection already closed, which can fail
+    -- the write instead.
+    atLimit = ReplyThenClose "ERROR Too many open connections\r\n"
     -- Versions as memcached reports them, with Ubuntu's suffix and a
     -- release candidate's; 1.10.0 and 1.6.9 catch comparing them as text.
     oldVersions =
