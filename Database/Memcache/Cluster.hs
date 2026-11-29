@@ -65,6 +65,11 @@ except when the number of live servers changes how many points each server
 gets (from 26 servers to 25, say): libmemcached rebuilds the ring from the
 live servers, while we keep every server's points.
 
+A server marked failed still gets the requests of 'serverOpExpecting', which
+runs a request against the server it is given. @flush@ uses it to send
+@flush_all@ to every server, so that a server marked failed doesn't serve
+values from before the flush once it is used again.
+
 = Upgrading from 0.4
 
 Versions before 0.5 compared a @hashable@ hash of the key with hashes of the
@@ -136,13 +141,14 @@ module Database.Memcache.Cluster (
 
         -- * Operations
         Retries, keyedOp, keyedOpExpecting, keyedOpExpectingOnce, keyedBatchOp,
-        anyOp, anyOpExpecting, allOp, allOpExpecting, allOp'
+        anyOp, anyOpExpecting, allOp, allOpExpecting, allOp', serverOpExpecting
     ) where
 
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Ketama as Ketama
 import           Database.Memcache.Server
 import           Database.Memcache.Types
+import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (slotTaken))
 
 import           Control.Concurrent       (threadDelay)
@@ -229,7 +235,8 @@ data Options = Options {
         -- Default is 200ms.
         optsFailRetryDelay       :: Milli,
         -- | How long to wait after a server has been marked down, before
-        -- trying to use it again.
+        -- trying to use it again. @flush@ doesn't wait: it is sent to every
+        -- server, marked down or not (see 'serverOpExpecting').
         --
         -- Default is 1500ms.
         optsDeadRetryDelay       :: Milli,
@@ -293,24 +300,6 @@ defaultOptions = Options {
 instance Default Options where
   def = defaultOptions
 
--- | Memcached cluster.
-data Cluster = Cluster {
-        -- | Either servers that discovery replaces, or a fixed set of servers
-        -- and their ketama ring, built on first use.
-        cServers         :: Either (MVar (V.Vector Server)) (V.Vector Server, Ketama.Ring),
-        -- | For servers in an 'MVar': the ketama ring last built and the
-        -- servers it was built for.
-        cRingCache       :: IORef (V.Vector Server, Ketama.Ring),
-
-        -- See @Options@ for description of these values.
-
-        cRetries         :: {-# UNPACK #-} !Int,
-        cFailDelay       :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cDeadDelay       :: !NominalDiffTime,
-        cTimeout         :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cGetServerForKey :: Cluster -> Key -> IO (Maybe Server)
-    }
-
 -- | Get the currently configured servers.
 getServers :: Cluster -> IO (V.Vector Server)
 getServers = either readMVar (pure . fst) . cServers
@@ -323,8 +312,13 @@ getServers = either readMVar (pure . fst) . cServers
 -- Every cluster made by 'setServers' shares that cache with the one it was
 -- made from, so alternating between two clusters with different hosts in
 -- their 'MVar's rebuilds the ring on each switch.
+--
+-- A client made by ElastiCache discovery has a thread that replaces its
+-- servers, which @quit@ stops. That thread doesn't replace the servers given
+-- here, so @quit@ on a cluster made from such a client by 'setServers' leaves
+-- the thread running.
 setServers :: Cluster -> Either (MVar (V.Vector Server)) (V.Vector Server) -> Cluster
-setServers c servers = c { cServers = fmap withRing servers }
+setServers c servers = c { cServers = fmap withRing servers, cStopRefresh = pure () }
 
 -- | Establish a new connection to a group of Memcached servers.
 newCluster :: [ServerSpec] -> Options -> IO Cluster
@@ -341,7 +335,8 @@ newCluster hosts Options{..} = do
             cFailDelay = toMicroseconds optsFailRetryDelay,
             cDeadDelay = fromRational $ toRational optsDeadRetryDelay / 1000,
             cTimeout   = toMicroseconds optsServerTimeout,
-            cGetServerForKey = optsGetServerForKey
+            cGetServerForKey = optsGetServerForKey,
+            cStopRefresh = pure ()
         }
 
 -- | Convert a duration in milliseconds to the microseconds that 'threadDelay'
@@ -725,26 +720,42 @@ anyOpWith c check req = do
         Nothing     -> throwIO $ ClientError NoServersReady
         Just (s, _) -> serverOp c s Resend check req
 
--- | Run a Memcached operation against all servers in the cluster, handling any
--- failures that occur, retrying the specified number of times. As with
--- 'keyedOp', of the replies it can read, only an error reply throws;
--- 'allOpExpecting' also rejects a reply the request cannot get. Also as with
--- 'keyedOp', the request is sent again after a failure, so it must be one
--- that can be repeated.
+-- | Run a Memcached operation against every server not marked failed, in
+-- turn, handling any failures that occur, retrying the specified number of
+-- times. A server that fails ends the operation, and the servers after it are
+-- not sent the request. As with 'keyedOp', of the replies it can read, only
+-- an error reply throws; 'allOpExpecting' also rejects a reply the request
+-- cannot get. Also as with 'keyedOp', the request is sent again after a
+-- failure, so it must be one that can be repeated.
 allOp :: Cluster -> ByteString -> IO [(Server, Response)]
 {-# INLINE allOp #-}
 allOp c req = forAliveServers c $ \s -> serverOp c s Resend rejectProtocolError req
 
 -- | Like 'allOp', but rejects a reply whose code is none of the given ones,
 -- as 'keyedOpExpecting' does. The servers after one whose reply is rejected
--- are not sent the request, as with a server that fails.
+-- are not sent the request, as with a server that fails. To send a request
+-- to every server, including servers marked failed, and carry on past a
+-- failure, run 'serverOpExpecting' for each server from 'getServers'.
 allOpExpecting :: Cluster -> String -> [ByteString] -> ByteString -> IO [(Server, Response)]
 {-# INLINE allOpExpecting #-}
 allOpExpecting c operation codes req =
     forAliveServers c $ \s -> serverOp c s Resend (expectReply operation codes) req
 
--- | Run a Memcached operation against all servers in the cluster, handling any
--- failures that occur, retrying the specified number of times. Similar to
+-- | Run a request against the given server, such as one from 'getServers',
+-- whether or not it is marked failed, rejecting a reply whose code is none
+-- of the given ones, as 'keyedOpExpecting' does. As with 'keyedOp', the
+-- request is sent again after a failure, so it must be one that can be
+-- repeated. If every attempt fails, the server is marked failed, as by any
+-- operation, and a server already marked failed is marked again from then. A
+-- server marked failed that answers stays marked: the other operations skip
+-- it until 'optsDeadRetryDelay' has passed since it was marked. @flush@ uses
+-- this to send @flush_all@ to every server.
+serverOpExpecting :: Cluster -> String -> [ByteString] -> Server -> ByteString -> IO Response
+{-# INLINE serverOpExpecting #-}
+serverOpExpecting c operation codes s = serverOp c s Resend (expectReply operation codes)
+
+-- | Run a Memcached operation against every server not marked failed, handling
+-- any failures that occur, retrying the specified number of times. Similar to
 -- 'anyOp' but allows more flexible interaction with the 'Server' than a single
 -- request and response. The operation must make its requests with
 -- 'withSocket' on the 'Server' it is given, not on another value for the same

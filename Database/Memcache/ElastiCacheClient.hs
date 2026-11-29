@@ -18,15 +18,17 @@ module Database.Memcache.ElastiCacheClient
   )
 where
 
-import Control.Concurrent (forkIOWithUnmask, threadDelay)
-import Control.Concurrent.MVar (MVar, modifyMVar_, newMVar)
-import Control.Monad (guard, when)
+import Control.Concurrent (forkIO, forkIOWithUnmask, killThread, threadDelay)
+import Control.Concurrent.MVar (MVar, mkWeakMVar, modifyMVar, newMVar)
+import Control.Monad (guard, void, when)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as C
 import Data.Char (isAscii, isSpace)
+import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List (sort)
 import qualified Data.List.NonEmpty as NE
+import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
@@ -41,12 +43,14 @@ import Database.Memcache.Errors (ClientError (Timeout), MemcacheError (ClientErr
 import Database.Memcache.Server (Server, closeAll, withSocket)
 import Database.Memcache.Socket (Connection, crlf, recvRawUntil, sendRaw, versionRequest)
 import Database.Memcache.Types.Authentication (Authentication (NoAuth))
+import Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import Database.Memcache.Types.ServerSpec (ServerSpec (..), parseServerSpec)
 import Database.Memcache.Util (note, readDecimal, withDetail)
 import Network.Socket (HostName, ServiceName)
+import System.Mem.Weak (Weak, deRefWeak)
 import System.Timeout (timeout)
 import Text.ParserCombinators.ReadP (readP_to_S)
-import UnliftIO.Exception (bracket, throwIO, throwString, tryAny, uninterruptibleMask_)
+import UnliftIO.Exception (bracket, finally, mask_, throwIO, throwString, tryAny, uninterruptibleMask_)
 
 -- | Parse an ElastiCache configuration endpoint.
 --
@@ -163,6 +167,14 @@ newtype ConfigurationEndpoint
 -- them the version applied last, and discovery tries again after the next
 -- interval.
 --
+-- The thread stops for good when the client is closed with
+-- 'Database.Memcache.Client.quit'. No refresh replaces the servers once their
+-- connections are closed, and a refresh in progress is abandoned, closing its
+-- connection to the endpoint. The thread also stops once the client has been
+-- garbage collected, as it doesn't keep the client reachable: at the end of
+-- the interval it is waiting out, or, for a refresh in progress, without
+-- replacing the servers.
+--
 -- Discovery connects to the configuration endpoint like any other server, so
 -- it fails for a cluster running a memcached older than 1.6.10, having sent
 -- only the authentication exchange, when the endpoint has credentials, and
@@ -176,6 +188,8 @@ newClient :: Options -> Int -> ConfigurationEndpoint -> IO Client
 newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClient resolveCluster'
   where
     acquireCfgClient = Client.newClient [unConfigurationEndpoint cfgEndpoint] options
+    -- This quits the first discovery's client, not the client returned, so
+    -- it doesn't stop the refresh thread.
     releaseCfgClient = Client.quit
     resolveCluster' cfgClient = do
       -- The first discovery applies its configuration whatever the version.
@@ -184,30 +198,55 @@ newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClie
 
       -- Prepare MVar
       serversMVar <- newMVar $ nodeServers nodes
+      -- The refresh thread gets the MVar only through a weak pointer, so
+      -- that it doesn't keep the client reachable, and can stop once the
+      -- client has been garbage collected.
+      servers <- mkWeakMVar serversMVar (pure ())
+      stopped <- newIORef False
       -- Refresh with asynchronous exceptions unmasked, whatever the caller's
       -- masking state. A thread forked inside mask_, as in a bracket's
       -- acquire, would otherwise refresh masked for good, and each refresh's
       -- time limit could interrupt it only where it waits.
-      _ <- forkIOWithUnmask $ \unmask ->
-        unmask $ repeatAutoDiscover options interval cfgEndpoint serversMVar version nodes
+      thread <- forkIOWithUnmask $ \unmask ->
+        unmask $ repeatAutoDiscover options interval cfgEndpoint servers stopped version nodes
+      -- What 'Client.quit' runs before it closes the servers' connections.
+      -- Once the flag is set, no refresh replaces the servers. Killing the
+      -- thread abandons a refresh in progress, but the kill alone can't stop
+      -- a swap: it can land after one, or be caught, as by a server
+      -- constructor that catches every exception. Another thread sends the
+      -- kill, so that quit doesn't wait while the refresh thread can't be
+      -- interrupted, as when it looks up the endpoint's name. Masked, so
+      -- that once the flag is set, the kill is sent.
+      let stop = mask_ $ do
+            atomicWriteIORef stopped True
+            void $ forkIO $ killThread thread
 
       -- The configuration client was made with the same options, so it only
       -- needs its servers replacing: cServers = Left <MVar <Vector Server>>
-      pure $ setServers cfgClient $ Left serversMVar
+      pure (setServers cfgClient $ Left serversMVar) { cStopRefresh = stop }
 
 -- | Refresh the servers in the 'MVar' every interval, starting from the
--- configuration version and the nodes of the first discovery. AWS's own
--- cluster client starts its refreshes from version -1 instead, whatever the
--- version of the configuration it was made with, so the first of them to read
--- a configuration applies it even at a lower or the same version. Starting
--- from the first discovery's version keeps that refresh from rolling the
--- servers back as well.
+-- configuration version and the nodes of the first discovery, until the flag
+-- is set or the 'MVar' has been garbage collected. AWS's own cluster client
+-- starts its refreshes from version -1 instead, whatever the version of the
+-- configuration it was made with, so the first of them to read a
+-- configuration applies it even at a lower or the same version. Starting from
+-- the first discovery's version keeps that refresh from rolling the servers
+-- back as well.
 repeatAutoDiscover
-  :: Options -> Int -> ConfigurationEndpoint -> MVar (V.Vector Server) -> ConfigVersion -> Nodes -> IO ()
-repeatAutoDiscover opts interval cfgEndpoint mVar initialVersion initialNodes = do
+  :: Options -> Int -> ConfigurationEndpoint -> Weak (MVar (V.Vector Server)) -> IORef Bool
+  -> ConfigVersion -> Nodes -> IO ()
+repeatAutoDiscover opts interval cfgEndpoint servers stopped initialVersion initialNodes = do
   cfgClient <- Client.newClient [unConfigurationEndpoint cfgEndpoint] opts
-  let refresh version nodes = do
+  -- Wait out the interval, then refresh, unless the client has been quit or
+  -- garbage collected meanwhile. The 'MVar' is dropped at once, so that the
+  -- thread doesn't keep it reachable while it waits.
+  let next version nodes = do
         threadDelay interval
+        quitting <- readIORef stopped
+        reachable <- isJust <$> deRefWeak servers
+        when (reachable && not quitting) $ refresh version nodes
+      refresh version nodes = do
         -- A refresh that fails or does not finish in time keeps the current
         -- servers. 'tryAny' lets asynchronous exceptions, such as
         -- 'killThread', through.
@@ -229,8 +268,8 @@ repeatAutoDiscover opts interval cfgEndpoint mVar initialVersion initialNodes = 
         Client.quit cfgClient
         case result of
           -- The refresh failed, or its configuration is no newer.
-          Left _ -> refresh version nodes
-          Right Nothing -> refresh version nodes
+          Left _ -> next version nodes
+          Right Nothing -> next version nodes
           Right (Just (version', nodes', gone, moved)) -> do
             -- Swap in the new servers, then close the connections of nodes
             -- that have gone, or whose IP address has changed. A request
@@ -239,12 +278,24 @@ repeatAutoDiscover opts interval cfgEndpoint mVar initialVersion initialNodes = 
             -- and the loop together, so that an asynchronous exception can't
             -- arrive between them, or stop the loop part way, and leave some
             -- of those connections open. Neither waits long: only this thread
-            -- takes the 'MVar', and 'closeAll' only ever waits briefly.
-            uninterruptibleMask_ $ do
-              modifyMVar_ mVar $ \_curServers -> pure $ nodeServers nodes'
-              mapM_ closeAll (gone ++ moved)
-            refresh version' nodes'
-  refresh initialVersion initialNodes
+            -- takes the 'MVar', and 'closeAll' only ever waits briefly. Once
+            -- the client has been quit or garbage collected, swap nothing in,
+            -- and stop.
+            swapped <- uninterruptibleMask_ $ do
+              target <- deRefWeak servers
+              replaced <- maybe (pure False) (swapTo nodes') target
+              when replaced $ mapM_ closeAll (gone ++ moved)
+              pure replaced
+            when swapped $ next version' nodes'
+      -- 'Client.quit' sets the flag before it reads the servers to close
+      -- their connections, so checking the flag while holding the 'MVar'
+      -- means that no refresh swaps in servers that quit doesn't close.
+      swapTo nodes' mVar = modifyMVar mVar $ \current -> do
+        quitting <- readIORef stopped
+        pure $ if quitting then (current, False) else (nodeServers nodes', True)
+  -- Close the connection to the endpoint too when the thread is killed, as
+  -- 'Client.quit' does to a refresh in progress.
+  next initialVersion initialNodes `finally` Client.quit cfgClient
 
 -- | The nodes found by discovery, by host and port, with the IP address listed
 -- for each and the servers made for each.

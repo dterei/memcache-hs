@@ -8,7 +8,7 @@ import           Control.Monad            (filterM, forM, forM_, unless, void)
 import qualified Data.ByteString.Char8    as B
 import           Data.Char                (isAscii)
 import           Data.Foldable            (toList)
-import           Data.IORef               (readIORef)
+import           Data.IORef               (readIORef, writeIORef)
 import           Data.Maybe               (isJust)
 import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Database.Memcache.Client as M
@@ -358,6 +358,22 @@ clusterSpecs ports = beforeAll newClusterClient $ do
     M.flush client Nothing
     flushCounts client `shouldReturn` map (+ 1) counts
     M.getMany client keys `shouldReturn` []
+
+  -- Skipped, a server marked dead would keep its keys, and serve them once it
+  -- is used again. The test's client has every server alive, so it can count
+  -- the flushes and read every server's keys.
+  it "flushes a server marked dead" $ \client -> do
+    storeKeys client
+    counts <- flushCounts client
+    other <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth | port <- ports] M.def
+    dead : _ <- toList <$> Cluster.getServers other
+    -- A failure time in the future keeps the server marked dead.
+    writeIORef (Server.failed dead) 1e10
+    M.flush other Nothing
+    flushCounts client `shouldReturn` map (+ 1) counts
+    M.getMany client keys `shouldReturn` []
+    readIORef (Server.failed dead) `shouldReturn` 1e10
+    M.quit other
  where
   -- Keys with spaces are sent in base64.
   keys =

@@ -193,6 +193,10 @@ import qualified Database.Memcache.ElastiCacheClient as EC
   mc <- EC.newClient M.def (60 * 1000000) endpoint
 ```
 
+`M.quit` stops the thread, so that no refresh replaces the servers once their
+connections are closed. The thread also stops once the client has been garbage
+collected.
+
 Discovery connects to the configuration endpoint like any other server, so it
 fails for a cluster running a memcached older than 1.6.10.
 
