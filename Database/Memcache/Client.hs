@@ -695,7 +695,7 @@ stats c key = validateStatsArgs key >> allOp' c (runStats key) >>= mapM rethrow
       | B.null args ||
         B.length args > 250 ||
         B.any (\byte -> byte < 0x20 || byte == 0x7f) args =
-          throwIO $ ClientError (KeyTooLong "invalid stats argument")
+          throwIO $ ClientError (InvalidArgument "stats argument")
       | otherwise = return ()
 
     -- Each line counts as sent, line end included. The entries kept are

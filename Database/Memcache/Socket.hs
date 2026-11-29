@@ -346,9 +346,9 @@ data WireKey = WireKey
 -- | Encode a key, using base64 when it contains protocol-invalid bytes.
 encodeKey :: Key -> Either ClientError WireKey
 encodeKey key
-  | B.null key = Left (KeyTooLong "empty key")
-  | B.length key > 250 = Left (KeyTooLong "key exceeds 250 bytes")
-  | B.length wire > 250 = Left (KeyTooLong "encoded key exceeds 250 bytes")
+  | B.null key = Left (InvalidKey "empty key")
+  | B.length key > 250 = Left (InvalidKey "key exceeds 250 bytes")
+  | B.length wire > 250 = Left (InvalidKey "encoded key exceeds 250 bytes")
   | otherwise = Right (WireKey wire b64)
   where
     b64 = B.any (\c -> c <= 0x20 || c == 0x7f) key
