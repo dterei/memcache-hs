@@ -263,9 +263,9 @@ data Options = Options {
         -- about /n/ + 1 times this per attempt, as /n/ single requests would.
         -- The batch keeps its connection all the while. Other requests to the
         -- server then wait for a free one if its pool has no other (it holds
-        -- one by default; see 'soNumResources'), and those that run out of
-        -- time waiting throw v'Timeout' without marking the server down, as
-        -- below.
+        -- up to four by default; see 'soNumResources'), and those that run
+        -- out of time waiting throw v'Timeout' without marking the server
+        -- down, as below.
         --
         -- An attempt that runs out of time while it is still waiting for a
         -- free connection never reached the server. It is retried like any
