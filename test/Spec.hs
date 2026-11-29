@@ -2460,10 +2460,15 @@ main = hspec $ do
       Auth.validateCredentials "user" "pass" `shouldBe` Right ()
       -- memcached's auth file splits each line at its first ':'.
       Auth.validateCredentials "user" "pa:ss" `shouldBe` Right ()
+      -- memcached splits the credentials it is sent at spaces only, and its
+      -- auth file ends a password only at CR, LF or NUL, so a tab is part of
+      -- either.
+      Auth.validateCredentials "us\ter" "pass" `shouldBe` Right ()
+      Auth.validateCredentials "user" "pa\tss" `shouldBe` Right ()
       mapM_ (\c -> Auth.validateCredentials ("us" <> c <> "er") "pass" `shouldSatisfy` isLeft)
-        [" ", "\t", "\r", "\n", "\0", ":"]
+        [" ", "\r", "\n", "\0", ":"]
       mapM_ (\c -> Auth.validateCredentials "user" ("pa" <> c <> "ss") `shouldSatisfy` isLeft)
-        [" ", "\t", "\r", "\n", "\0"]
+        [" ", "\r", "\n", "\0"]
 
     it "authenticates each new client connection" $
       withMockServer (authExchange ++ [supported, MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server -> do
@@ -4600,10 +4605,10 @@ keyGen = B.pack <$> do
   vectorOf len (frequency [(8, choose (0x21, 0x7e)), (1, arbitrary)])
 
 -- | Non-empty credentials of arbitrary bytes, biased towards ones a URI
--- must escape, without the bytes 'validateCredentials' rejects (space, tab,
--- CR, LF, NUL) or any in @extra@.
+-- must escape, without the bytes 'validateCredentials' rejects (space, CR,
+-- LF, NUL) or any in @extra@.
 credentialGen :: String -> Gen B.ByteString
-credentialGen extra = C.pack <$> listOf1 (byte `suchThat` (`notElem` (" \t\r\n\0" <> extra)))
+credentialGen extra = C.pack <$> listOf1 (byte `suchThat` (`notElem` (" \r\n\0" <> extra)))
   where
     byte = frequency [(4, choose ('\0', '\xff')), (1, elements ":@%/?#[]")]
 

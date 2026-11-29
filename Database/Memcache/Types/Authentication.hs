@@ -44,9 +44,11 @@ type Username = ByteString
 type Password = ByteString
 
 -- | Check credentials before they are sent: neither part may contain a
--- space, tab, CR, LF or NUL, and the username may not contain @:@. The
+-- space, CR, LF or NUL, and the username may not contain @:@. The
 -- password may contain @:@, as memcached's auth file splits each line at
--- its first @:@.
+-- its first @:@. Either part may contain a tab: memcached splits the
+-- credentials it is sent at spaces only, and its auth file ends a password
+-- only at CR, LF or NUL.
 validateCredentials :: Username -> Password -> Either String ()
 validateCredentials user pass
     | B8.elem ':' user || B8.any forbidden user =
@@ -54,4 +56,4 @@ validateCredentials user pass
     | B8.any forbidden pass = Left "password contains a forbidden delimiter"
     | otherwise = Right ()
   where
-    forbidden c = c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0'
+    forbidden c = c == ' ' || c == '\r' || c == '\n' || c == '\0'

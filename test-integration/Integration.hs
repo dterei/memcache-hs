@@ -308,6 +308,13 @@ authSpecs port = do
     client <- M.newClient [server (M.Auth "colon" "se:cr:et")] M.def
     _ <- M.set client "integration-auth-colon" "value" 0 0
     fmap first <$> M.get client "integration-auth-colon" `shouldReturn` Just "value"
+
+  -- memcached splits the credentials it is sent at spaces only, and its auth
+  -- file ends a password only at CR, LF or NUL.
+  it "accepts a username and a password containing a tab" $ do
+    client <- M.newClient [server (M.Auth "tab\tuser" "tab\tsecret")] M.def
+    _ <- M.set client "integration-auth-tab" "value" 0 0
+    fmap first <$> M.get client "integration-auth-tab" `shouldReturn` Just "value"
  where
   server = ServerSpec "127.0.0.1" (show port)
   isBadCommand (M.ProtocolError (M.BadCommand _)) = True
@@ -731,15 +738,15 @@ withMemcacheds executable n action =
   withMemcached executable [] $ \port ->
     withMemcacheds executable (n - 1) $ \ports -> action (port : ports)
 
--- | Run an action with an auth file allowing @user@ / @secret@ and
--- @colon@ / @se:cr:et@.
+-- | Run an action with an auth file allowing @user@ / @secret@,
+-- @colon@ / @se:cr:et@, and "tab\tuser" / "tab\tsecret", which hold tabs.
 withAuthfile :: (FilePath -> IO a) -> IO a
 withAuthfile action = do
   tmp <- getTemporaryDirectory
   -- Default permissions, so a memcached that drops privileges (e.g. when
   -- started as root with -u) can still read it.
   bracket (openTempFileWithDefaultPermissions tmp "memcached-auth") (removeFile . fst) $ \(path, handle) -> do
-    hPutStr handle "user:secret\ncolon:se:cr:et\n"
+    hPutStr handle "user:secret\ncolon:se:cr:et\ntab\tuser:tab\tsecret\n"
     hClose handle
     action path
 
