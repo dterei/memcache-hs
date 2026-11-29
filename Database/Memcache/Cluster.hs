@@ -207,8 +207,8 @@ data Options = Options {
         -- connection, connecting, authenticating or checking the server's
         -- version, or on finding that the server has closed or reset the
         -- connection, or that bytes from the server are already waiting on
-        -- it. Those are @increment@, @decrement@, @append@, @prepend@, @add@
-        -- and @delete@, and @cas@ and @replace@ with a version other than 0.
+        -- it. Those are @increment@, @decrement@, @append@, @prepend@, @add@,
+        -- @delete@ and @cas@, and @replace@ with a version.
         -- Once the request may have reached the server, a failure such as a
         -- timeout, a network error, the server closing the connection, a
         -- reply that can't be read or a @SERVER_ERROR@ that names no status
@@ -223,7 +223,7 @@ data Options = Options {
         --
         -- Every other operation is retried after any failure, so the server
         -- may carry out its request more than once: gets, @touch@, @set@,
-        -- @cas@ and @replace@ with version 0, the batches of @getMany@,
+        -- @replace@ without a version, the batches of @getMany@,
         -- @setMany@ and @deleteMany@, @flush@, @stats@ and @version@, and
         -- the operations of 'keyedOp', 'anyOp', 'allOp' and 'allOp''. Sent
         -- again, these leave the same data and get an answer as true as the
