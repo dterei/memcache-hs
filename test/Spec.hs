@@ -1711,6 +1711,88 @@ main = hspec $ do
           waitForRequests server 2 `shouldReturn` ["version\r\n", "md key\r\n"]
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
 
+    -- A batch's first reply's timeout covers the wait for the connection too,
+    -- as a single request's does. As above, the getMany waits 500 ms for the
+    -- only connection, and the mock takes 800 ms over the first reply, so the
+    -- getMany runs out of its 1 s using the connection, and its only attempt
+    -- marks the server dead. The mock may read the batch's mn once that
+    -- reply is sent.
+    it "counts the wait for the connection towards the timeout of a batch's first reply" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+        [DelayMS 800 (MR "VA 1 c1 O0\r\na\r\n"), MR "MN\r\n"] $ \server client -> do
+          [s] <- toList <$> Cluster.getServers client
+          held <- newEmptyMVar
+          release <- newEmptyMVar
+          holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> takeMVar release
+          takeMVar held
+          getting <- async $ Client.getMany client ["one"]
+          waitUntilBlocked getting
+          threadDelay 500000
+          putMVar release ()
+          wait holder
+          wait getting `shouldThrow` (== ClientError Timeout)
+          take 2 <$> waitForRequests server 2 `shouldReturn` ["version\r\n", "mg one v f c q O0\r\n"]
+          readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- In a batch, each reply has a timeout of its own, as the single
+    -- requests the batch stands for would. Here the mock takes 200 ms over
+    -- each of the four replies to a batch of three requests and its mn: each
+    -- comes well within its 500 ms, though the batch takes 800 ms. Its only
+    -- attempt must succeed, having sent the batch once.
+    forM_
+      [ ("getMany",
+          \c -> Client.getMany c ["one", "two", "three"]
+            `shouldReturn` [("one", ("a", 0, 1)), ("two", ("b", 0, 2)), ("three", ("c", 0, 3))],
+          ["VA 1 c1 O0\r\na\r\n", "VA 1 c2 O1\r\nb\r\n", "VA 1 c3 O2\r\nc\r\n"],
+          ["mg one v f c q O0\r\n", "mg two v f c q O1\r\n", "mg three v f c q O2\r\n"])
+      , ("setMany",
+          \c -> Client.setMany c [("one", "a", 0, 0), ("two", "b", 0, 0), ("three", "c", 0, 0)]
+            `shouldReturn` [("one", 1), ("two", 2), ("three", 3)],
+          ["HD c1 O0\r\n", "HD c2 O1\r\n", "HD c3 O2\r\n"],
+          ["ms one 1 F0 T0 MS c O0\r\na\r\n", "ms two 1 F0 T0 MS c O1\r\nb\r\n", "ms three 1 F0 T0 MS c O2\r\nc\r\n"])
+      , ("deleteMany",
+          \c -> Client.deleteMany c ["one", "two", "three"],
+          ["HD O0\r\n", "NF O1\r\n", "HD O2\r\n"],
+          ["md one O0\r\n", "md two O1\r\n", "md three O2\r\n"])
+      ] $ \(operation, run, replies, requests) ->
+      it ("gives each reply to a " <> operation <> " batch a timeout of its own") $
+        withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+          (map (DelayMS 200 . MR) (replies ++ ["MN\r\n"])) $ \server client -> do
+            [s] <- toList <$> Cluster.getServers client
+            run client
+            mockRequests server `shouldReturn` "version\r\n" : requests ++ ["mn\r\n"]
+            readIORef (Server.failed s) `shouldReturn` 0
+
+    -- A reply that never comes still times out, a timeout after the reply
+    -- before it was read. Here the mock answers the first request after
+    -- 200 ms and never answers the second, so the only attempt runs out of
+    -- time 700 ms in at the earliest, where one timeout for the whole batch
+    -- ran out after 500 ms, and marks the server dead. The extra Noop keeps
+    -- the mock reading, so the attempt times out rather than reading the end
+    -- of the connection.
+    it "times out a batch whose next reply never comes, a timeout after the reply before it" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+        [DelayMS 200 (MR "VA 1 c1 O0\r\na\r\n"), Noop, Noop, Noop] $ \server client -> do
+          [s] <- toList <$> Cluster.getServers client
+          start <- getMonotonicTime
+          timeout 5000000 (Client.getMany client ["one", "two"]) `shouldThrow` (== ClientError Timeout)
+          end <- getMonotonicTime
+          (end - start) `shouldSatisfy` (>= 0.65)
+          readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+          mockRequests server `shouldReturn`
+            ["version\r\n", "mg one v f c q O0\r\n", "mg two v f c q O1\r\n", "mn\r\n"]
+
+    -- A reply's timeout doesn't start again while the reply comes in
+    -- pieces. Here the first reply's line comes at once, but its value comes
+    -- a byte at a time, 250 ms apart, as the mock reads each of the batch's
+    -- later requests: it would take 1 s, twice the reply's 500 ms.
+    it "times out a batch reply that trickles in for longer than its timeout" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+        (MR "VA 4 c1 O0\r\n" : replicate 3 (DelayMS 250 (MR "x")) ++ [DelayMS 250 (MR "x\r\nMN\r\n")]) $
+        \_ client ->
+          timeout 5000000 (Client.getMany client ["one", "two", "three", "four"])
+            `shouldThrow` (== ClientError Timeout)
+
     -- The last attempt decides whether the server is marked dead. Here the
     -- first attempt times out waiting for the connection, which another
     -- thread holds for 800 ms. The second attempt starts 1 s later, gets the

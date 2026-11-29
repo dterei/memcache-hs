@@ -96,6 +96,7 @@ library
     Database.Memcache.Types
 
   other-modules:
+    Database.Memcache.Timeout
     Database.Memcache.Types.Authentication
     Database.Memcache.Types.Cluster
     Database.Memcache.Types.Server
