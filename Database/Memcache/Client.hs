@@ -204,12 +204,12 @@ type StatResults = [(ByteString, ByteString)]
 -- opened on first use and reused across requests. A client created for each
 -- request instead opens (and, with credentials, authenticates) a new
 -- connection to every server it uses, every time. Each pool holds as many
--- connections as 'soNumResources' and 'soNumStripes' allow, one by default
--- (with resource-pool 0.3, one for each capability), so concurrent requests to
--- a server beyond that wait for a free connection. The wait counts towards
--- each attempt's 'optsServerTimeout'. If the last attempt runs out of time
--- while still waiting, the server isn't marked down; running out of time
--- afterwards is a server failure, however long the wait was.
+-- connections as 'soNumResources' and 'soNumStripes' allow, one by default,
+-- so concurrent requests to a server beyond that wait for a free connection.
+-- The wait counts towards each attempt's 'optsServerTimeout'. If the last
+-- attempt runs out of time while still waiting, the server isn't marked down;
+-- running out of time afterwards is a server failure, however long the wait
+-- was.
 --
 -- Nothing is sent until an operation needs a connection to a server. Each new
 -- connection then checks the server's version, and refuses a server older than
