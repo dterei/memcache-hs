@@ -326,7 +326,8 @@ get c k = do
     (_, ErrKeyNotFound) -> return Nothing
     _ -> failResponse response "GET"
 
--- | Fetch many keys. Missing keys are omitted from the result.
+-- | Fetch many keys, returning the hits in the order of the keys given.
+-- Missing keys are omitted from the result.
 --
 -- The requests to each server are pipelined, in batches of up to 256 keys.
 -- Each reply in a batch has its own 'optsServerTimeout', as a 'get' would:
@@ -382,11 +383,10 @@ set :: Client -> Key -> Value -> Flags -> Expiration -> IO Version
 set c k v f e = store c k v f e 0 Set "SET"
 
 -- | Store many key-value pairs, as 'set' does, returning the new @Version@ of
--- each. Like 'getMany', the requests to each server are pipelined, and the
--- results are grouped by server rather than in the order given; within a
--- server they keep the input order. A key given more than once is stored
--- once per occurrence, in order, so its last entry in the result is the
--- version now stored. Use an expiration value of @0@ to store forever.
+-- each, in the order given. Like 'getMany', the requests to each server are
+-- pipelined. A key given more than once is stored once per occurrence, in
+-- order, so its last entry in the result is the version now stored. Use an
+-- expiration value of @0@ to store forever.
 --
 -- Every key, and the length of every value, is checked before anything is
 -- sent, so an invalid key or a value larger than 1 GiB stores nothing. Every

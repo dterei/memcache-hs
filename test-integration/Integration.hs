@@ -136,7 +136,6 @@ integrationSpecs port = beforeAll (newClient port) $ do
     let items = [("integration-set-many", "one", 1, 0), ("integration set many", "two", 2, 0)]
         keys = [key | (key, _, _, _) <- items]
     versions <- M.setMany client items
-    -- One server, so the results are in the order given.
     map fst versions `shouldBe` keys
     values <- M.getMany client keys
     values `shouldMatchList`
@@ -344,16 +343,16 @@ clusterSpecs ports = beforeAll newClusterClient $ do
     held `shouldSatisfy` (not . any null)
     held `shouldBe` [filter ((== Just port) . owner) keys | port <- ports]
 
-  it "gets many keys" $ \client -> do
+  it "gets many keys in the order given" $ \client -> do
     storeKeys client
     values <- M.getMany client keys
-    map fst values `shouldMatchList` keys
+    map fst values `shouldBe` keys
 
   it "sets and deletes many keys" $ \client -> do
     versions <- M.setMany client [(key, key, 0, 0) | key <- keys]
-    map fst versions `shouldMatchList` keys
+    map fst versions `shouldBe` keys
     values <- M.getMany client keys
-    values `shouldMatchList` [(key, (key, 0, version)) | (key, version) <- versions]
+    values `shouldBe` [(key, (key, 0, version)) | (key, version) <- versions]
     M.deleteMany client keys
     M.getMany client keys `shouldReturn` []
 

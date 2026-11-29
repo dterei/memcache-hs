@@ -587,6 +587,13 @@ main = hspec $ do
       withClient [MR "VA 1 f0 c1 O0\r\na\r\n", Noop, MR "VA 1 f0 c1 O2\r\na\r\n", MR "MN\r\n"] $ \client ->
         Client.getMany client ["key", "other", "key"] `shouldReturn` [("key", ("a", 0, 1)), ("key", ("a", 0, 1))]
 
+    it "returns the hits in the order of the keys, across servers" $
+      withTwoServerClient
+        [MR "VA 2 f0 c1 O0\r\na1\r\n", Noop, MR "VA 2 f0 c5 O4\r\na3\r\n", MR "MN\r\n"]
+        [MR "VA 2 f0 c2 O1\r\nb1\r\n", MR "VA 2 f0 c4 O3\r\nb2\r\n", MR "MN\r\n"] $ \_ _ client ->
+          Client.getMany client ["a1", "b1", "a2", "b2", "a3"] `shouldReturn`
+            [("a1", ("a1", 0, 1)), ("b1", ("b1", 0, 2)), ("b2", ("b2", 0, 4)), ("a3", ("a3", 0, 5))]
+
     -- A server's sid hashes its host and port, so two servers can have the
     -- same sid. They are still two servers, and each gets its own keys.
     -- Where the requests went is checked first, as the batch fails if both
@@ -788,12 +795,12 @@ main = hspec $ do
           [ "version\r\n"
           , "ms key 3 F0 T0 MS c O0\r\nold\r\n", "ms key 3 F0 T0 MS c O1\r\nnew\r\n", "mn\r\n" ]
 
-    it "groups results by server, keeping each server's keys in order" $
+    it "returns the versions in the order given, across servers" $
       withTwoServerClient
         [MR "HD c1 O0\r\n", MR "HD c2 O2\r\n", MR "MN\r\n"]
         [MR "HD c3 O1\r\n", MR "MN\r\n"] $ \a b client -> do
           Client.setMany client [("a1", "x", 0, 0), ("b1", "y", 0, 0), ("a2", "z", 0, 0)]
-            `shouldReturn` [("a1", 1), ("a2", 2), ("b1", 3)]
+            `shouldReturn` [("a1", 1), ("b1", 3), ("a2", 2)]
           mockRequests a `shouldReturn`
             [ "version\r\n"
             , "ms a1 1 F0 T0 MS c O0\r\nx\r\n", "ms a2 1 F0 T0 MS c O2\r\nz\r\n", "mn\r\n" ]
