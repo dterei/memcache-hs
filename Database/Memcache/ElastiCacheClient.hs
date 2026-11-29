@@ -39,7 +39,7 @@ import Data.Word (Word64)
 import Database.Memcache.Client (Client, optsServerSpecsToServers, optsServerOptions, optsServerTimeout)
 import qualified Database.Memcache.Client as Client
 import Database.Memcache.Cluster (Options, getServers, setServers)
-import Database.Memcache.Errors (ClientError (Timeout), MemcacheError (ClientError))
+import Database.Memcache.Errors (ClientError (Timeout), MemcacheError (ClientError, DiscoveryError))
 import Database.Memcache.Server (Server, closeAll, withSocket)
 import Database.Memcache.Socket (Connection, crlf, recvRawUntil, sendRaw, versionRequest)
 import Database.Memcache.Types.Authentication (Authentication (NoAuth))
@@ -50,7 +50,7 @@ import Network.Socket (HostName, ServiceName)
 import System.Mem.Weak (Weak, deRefWeak)
 import System.Timeout (timeout)
 import Text.ParserCombinators.ReadP (readP_to_S)
-import UnliftIO.Exception (bracket, finally, mask_, throwIO, throwString, tryAny, uninterruptibleMask_)
+import UnliftIO.Exception (bracket, finally, mask_, throwIO, tryAny, uninterruptibleMask_)
 
 -- | Parse an ElastiCache configuration endpoint.
 --
@@ -115,16 +115,16 @@ newtype ConfigurationEndpoint
 -- which asks for the version, then asking for it again and for the cluster
 -- configuration), or this throws v'ClientError' 'Timeout'. If the endpoint
 -- sends an error reply, such as the @ERROR@ that plain memcached sends as it
--- has no @config@ command, this throws a @StringException@ from
--- "UnliftIO.Exception", as it does for a reply that can't be parsed, a
--- version of more than 64 bytes, and a configuration whose version can't be
--- read, or that lists no nodes, more than 1,000, an empty node, the same host
--- and port twice, or a node that isn't a plain host and port: one whose host
--- or port is empty, or whose host has a character, such as @\/@, @?@ or @\@@,
--- that would change the host or port, add credentials or make the node a Unix
--- socket on this machine. A host given as an IPv6 address in brackets is
--- rejected too. If a reply goes on for more than 1 MiB without the line end
--- or the @END@ line that discovery is waiting for, this throws
+-- has no @config@ command, this throws 'DiscoveryError', as it does for a
+-- reply that can't be parsed, a version of more than 64 bytes, and a
+-- configuration whose version can't be read, or that lists no nodes, more
+-- than 1,000, an empty node, the same host and port twice, or a node that
+-- isn't a plain host and port: one whose host or port is empty, or whose host
+-- has a character, such as @\/@, @?@ or @\@@, that would change the host or
+-- port, add credentials or make the node a Unix socket on this machine. A
+-- host given as an IPv6 address in brackets is rejected too. If a reply goes
+-- on for more than 1 MiB without the line end or the @END@ line that
+-- discovery is waiting for, this throws
 -- v'Database.Memcache.Errors.ProtocolError'
 -- 'Database.Memcache.Errors.BadLength'.
 --
@@ -333,7 +333,7 @@ resolveCluster cfgClient = do
 
   server <-
     case V.uncons servers of
-      Nothing -> throwString "No servers were found"
+      Nothing -> throwIO $ DiscoveryError "No servers were found"
       Just (s, _) -> pure s
 
   withSocket server $ \socket -> do
@@ -514,7 +514,7 @@ recvConfigReply socket = do
   line <- recvRawUntil crlf socket
   let text = C.dropEnd (C.length crlf) line
   when (C.takeWhile (/= ' ') text `elem` ["ERROR", "CLIENT_ERROR", "SERVER_ERROR"]) $
-    throwString $ "Configuration endpoint replied" `withDetail` C.unpack text
+    throwIO $ DiscoveryError $ "Configuration endpoint replied" `withDetail` C.unpack text
   -- Otherwise read through the first END. This line can end with it: when
   -- the cluster key is missing, the reply is the END line alone.
   if end `C.isSuffixOf` line
@@ -524,4 +524,4 @@ recvConfigReply socket = do
     end = "END" <> crlf
 
 unTry :: Either String a -> IO a
-unTry = either throwString pure
+unTry = either (throwIO . DiscoveryError) pure

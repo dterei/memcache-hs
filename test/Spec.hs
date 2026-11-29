@@ -45,7 +45,7 @@ import           System.Mem                (performMajorGC)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
                                             asyncThreadId, cancel, mapConcurrently, wait)
-import           UnliftIO.Exception        (StringException (..), tryIO)
+import           UnliftIO.Exception        (tryIO)
 
 main :: IO ()
 main = hspec $ do
@@ -476,6 +476,7 @@ main = hspec $ do
           checkIdle c `shouldThrow` anyIOException
 
   describe "error messages" $ do
+    -- Not DiscoveryError, as discovery escapes its message itself.
     let everyError detail =
           map OpError
             [ NoError, ErrKeyNotFound, ErrKeyExists, ErrValueTooLarge
@@ -503,6 +504,8 @@ main = hspec $ do
         `shouldBe` "memcache client error: invalid argument: stats argument"
       displayException (ProtocolError (UnknownStatus "XX"))
         `shouldBe` "memcached protocol error: unknown response code: XX"
+      displayException (DiscoveryError "Configuration lists no nodes")
+        `shouldBe` "ElastiCache discovery failed: Configuration lists no nodes"
 
     it "describes an empty response line" $
       recvResponseFrom "\r\n" `shouldThrow` displays "memcached protocol error: empty response line"
@@ -2798,7 +2801,7 @@ main = hspec $ do
             <> body <> "\r\nEND\r\n"
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
         EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-          \(StringException message _) -> message == "Not a valid URI: memcached://bad{host:11211"
+          (== DiscoveryError "Not a valid URI: memcached://bad{host:11211")
 
     prop "never echoes the password of an invalid URI" $
       forAll keyGen $ \pass ->
@@ -3332,7 +3335,7 @@ main = hspec $ do
       it ("asks an endpoint at version " <> version <> " with " <> request) $
         withMockMemcached supportedVersion [MR ("VERSION " <> C.pack version <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
           timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-            \(StringException message _) -> message == "Configuration endpoint replied: ERROR"
+            (== DiscoveryError "Configuration endpoint replied: ERROR")
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", C.pack request <> "\r\n"]
 
     -- The version is read leniently: discovery skips the line's first 8
@@ -3345,7 +3348,7 @@ main = hspec $ do
       it ("reads the version reply " <> show line) $
         withMockMemcached supportedVersion [MR (C.pack line <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
           timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-            \(StringException message _) -> message == "Configuration endpoint replied: ERROR"
+            (== DiscoveryError "Configuration endpoint replied: ERROR")
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", C.pack request <> "\r\n"]
 
     -- A version reply discovery can't read is an error, as another reply it
@@ -3355,18 +3358,18 @@ main = hspec $ do
       it ("rejects the version reply " <> show line) $
         withMockMemcached supportedVersion [MR (C.pack line <> "\r\n"), Noop] $ \cfg -> do
           timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-            \(StringException message _) -> message == "Unrecognized version reply: " <> line
+            (== DiscoveryError ("Unrecognized version reply: " <> line))
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n"]
 
     it "reads a version of up to 64 bytes" $ do
       let versionOf n = "VERSION 1.6.12-" <> C.replicate (n - 7) 'a'
       withMockMemcached supportedVersion [MR (versionOf 64 <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
         timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-          \(StringException message _) -> message == "Configuration endpoint replied: ERROR"
+          (== DiscoveryError "Configuration endpoint replied: ERROR")
         mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", "config get cluster\r\n"]
       withMockMemcached supportedVersion [MR (versionOf 65 <> "\r\n"), Noop] $ \cfg -> do
         timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-          \(StringException message _) -> message == "Unrecognized version reply: " <> C.unpack (versionOf 65)
+          (== DiscoveryError ("Unrecognized version reply: " <> C.unpack (versionOf 65)))
         mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n"]
 
     -- Reading a version of 32,000 numbers took seconds, which the time limit
@@ -3384,8 +3387,9 @@ main = hspec $ do
       it ("fails at once on a long version reply" <> how) $
         withMockMemcached supportedVersion [reply, Noop, Noop] $ \cfg -> do
           begin <- getMonotonicTime
-          run (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-            \(StringException message _) -> "Unrecognized version reply: VERSION 1.1.1." `isPrefixOf` message
+          run (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow` \err ->
+            "ElastiCache discovery failed: Unrecognized version reply: VERSION 1.1.1."
+              `isPrefixOf` displayException (err :: MemcacheError)
           elapsed <- subtract begin <$> getMonotonicTime
           elapsed `shouldSatisfy` (< 2)
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n"]
@@ -3408,7 +3412,7 @@ main = hspec $ do
               <> body <> "\r\nEND\r\n"
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
           EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-            \(StringException message _) -> message == expected
+            (== DiscoveryError expected)
 
     -- Other hosts change the node in other ways. "/" or "?" ends the host,
     -- so the port is lost. The host is what follows "@", and what comes
@@ -3426,8 +3430,8 @@ main = hspec $ do
         let node = host <> "|10.0.0.1|" <> port
         it ("won't take the node " <> show node) $
           withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" [node]), Noop] $ \cfg ->
-            EC.newClient Client.def hour (endpoint cfg) `shouldThrow` \(StringException message _) ->
-              message == "Node is not a plain host and port: memcached://" <> C.unpack host <> ":" <> C.unpack port
+            EC.newClient Client.def hour (endpoint cfg) `shouldThrow` (== DiscoveryError
+              ("Node is not a plain host and port: memcached://" <> C.unpack host <> ":" <> C.unpack port))
 
     -- An error reply is one line with no END line after it, and memcached
     -- keeps the connection open, as the Noop does: discovery must not wait
@@ -3438,7 +3442,7 @@ main = hspec $ do
         it ("throws at once when " <> C.unpack request <> " gets " <> reply) $
           withMockMemcached supportedVersion [MR ("VERSION " <> version <> "\r\n"), MR (C.pack reply <> "\r\n"), Noop] $ \cfg -> do
             timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-              \(StringException message _) -> message == "Configuration endpoint replied: " <> reply
+              (== DiscoveryError ("Configuration endpoint replied: " <> reply))
             mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", request <> "\r\n"]
 
     -- With no Noop the mock closes the connection after the error line, as
@@ -3447,17 +3451,22 @@ main = hspec $ do
     it "reports an error reply even when the endpoint then closes the connection" $
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR "ERROR\r\n"] $ \cfg ->
         timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-          \(StringException message _) -> message == "Configuration endpoint replied: ERROR"
+          (== DiscoveryError "Configuration endpoint replied: ERROR")
 
     -- A miss is END alone, so the reply's first line is also its last.
     it "reports a missing cluster key when discovery's version request gets a version before 1.4.14" $
       withMockMemcached supportedVersion [MR "VERSION 1.4.5\r\n", MR "END\r\n", Noop] $ \cfg ->
         timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-          \(StringException message _) -> message == "Unrecognized number of lines: 1"
+          (== DiscoveryError "Unrecognized number of lines: 1")
+
+    it "fails when the options make no server for the endpoint" $
+      withMockMemcached "1.6.12" [] $ \cfg -> do
+        let opts = Client.def { Client.optsServerSpecsToServers = \_ _ -> pure [] }
+        EC.newClient opts hour (endpoint cfg) `shouldThrow` (== DiscoveryError "No servers were found")
 
     -- The endpoint's text goes into these errors escaped, and cut to its
-    -- first 200 characters, as displayException does for a MemcacheError, so
-    -- that it can't break the lines of a log.
+    -- first 200 characters, so that it can't break the lines of a log, and
+    -- displayException doesn't escape it again.
     forM_
       [ ("an error reply", MR "SERVER_ERROR x\ESC[2J\nforged log line\r\n",
           "Configuration endpoint replied: SERVER_ERROR x\\ESC[2J\\nforged log line")
@@ -3470,8 +3479,9 @@ main = hspec $ do
       ] $ \(what, reply, expected) ->
       it ("escapes and shortens the endpoint's text in the error for " <> what) $
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", reply, Noop] $ \cfg ->
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
-            \(StringException message _) -> message == expected
+          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow` \err ->
+            err == DiscoveryError expected
+              && displayException err == "ElastiCache discovery failed: " <> expected
 
     -- A config whose node line is empty, or only spaces, lists no nodes. The
     -- error says so, rather than that the line, taken as one empty entry,
@@ -3480,7 +3490,7 @@ main = hspec $ do
       it ("rejects a config whose node line is " <> what) $
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" entries), Noop] $ \cfg ->
           EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-            \(StringException message _) -> message == "Configuration lists no nodes"
+            (== DiscoveryError "Configuration lists no nodes")
 
     -- Two spaces between nodes make an empty entry, as the line is split at
     -- each space. The error says that the config lists an empty node, rather
@@ -3489,7 +3499,7 @@ main = hspec $ do
       let config = configListing "1" ["a|10.0.0.1|1", "", "b|10.0.0.2|2"]
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
         EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-          \(StringException message _) -> message == "Configuration lists an empty node"
+          (== DiscoveryError "Configuration lists an empty node")
 
     -- ElastiCache allows far fewer nodes in a cluster. A config reply of
     -- 300 KB can list 10,000, and discovery would make a server for each,
@@ -3512,7 +3522,7 @@ main = hspec $ do
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" (manyNodes 1001)), Noop] $ \cfg ->
         withDiscovery Client.def $ \opts _ made -> do
           EC.newClient opts hour (endpoint cfg) `shouldThrow`
-            \(StringException message _) -> message == "Configuration lists 1001 nodes, over the limit of 1000"
+            (== DiscoveryError "Configuration lists 1001 nodes, over the limit of 1000")
           filter (/= [mockServerSpec cfg]) <$> made `shouldReturn` []
 
     -- Discovery counts the nodes before it parses any of them, so that a
@@ -3521,7 +3531,7 @@ main = hspec $ do
     it "counts the nodes before parsing any of them" $
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" ("bad" : manyNodes 1000)), Noop] $ \cfg ->
         EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-          \(StringException message _) -> message == "Configuration lists 1001 nodes, over the limit of 1000"
+          (== DiscoveryError "Configuration lists 1001 nodes, over the limit of 1000")
 
     -- A node listed twice would get a second server, which its keys would
     -- fall back to when the first is marked failed. Nodes are told apart by
@@ -3534,7 +3544,7 @@ main = hspec $ do
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
           withDiscovery Client.def $ \opts _ made -> do
             EC.newClient opts hour (endpoint cfg) `shouldThrow`
-              \(StringException message _) -> message == "Node listed twice: 127.0.0.1:" <> show (mockPort a)
+              (== DiscoveryError ("Node listed twice: 127.0.0.1:" <> show (mockPort a)))
             filter (/= [mockServerSpec cfg]) <$> made `shouldReturn` []
 
     -- A configuration's version is the line before its nodes. Discovery
@@ -3568,7 +3578,7 @@ main = hspec $ do
         withMockMemcached "1.6.12"
             [MR "VERSION 1.6.12\r\n", MR (configListing version ["127.0.0.1|127.0.0.1|11211"]), Noop] $ \cfg ->
           EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
-            \(StringException message _) -> message == expected
+            (== DiscoveryError expected)
 
     -- When a request is never answered, discovery gives up once
     -- optsServerTimeout has passed. The limit is above the 750 ms default, so

@@ -35,7 +35,7 @@ import           System.Process           (ProcessHandle, callProcess, createPro
 import           System.Timeout           (timeout)
 import           Test.Hspec
 import qualified UnliftIO.Async           as Async
-import           UnliftIO.Exception       (StringException (..), try)
+import           UnliftIO.Exception       (try)
 
 main :: IO ()
 main = do
@@ -602,7 +602,7 @@ elastiCacheSpecs port =
       EC.parseConfigurationEndpoint ("memcached://127.0.0.1:" <> show port <> "/x.cfg")
     -- The outer timeout turns a hang into a failure.
     timeout 5000000 (EC.newClient M.def (3600 * 1000000) endpoint) `shouldThrow`
-      \(StringException message _) -> message == "Configuration endpoint replied: ERROR"
+      (== M.DiscoveryError "Configuration endpoint replied: ERROR")
 
 newClient :: Int -> IO M.Client
 newClient port = do

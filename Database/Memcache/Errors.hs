@@ -26,11 +26,9 @@ import           Database.Memcache.Util (withDetail)
 import           UnliftIO.Exception
 
 -- | The exceptions that a Memcached client throws, other than an
--- 'IOException' from the network and those below. ElastiCache's
--- 'Database.Memcache.ElastiCacheClient.newClient' throws a @StringException@
--- when discovery fails on the configuration endpoint's reply. Settings the
--- client can't use throw an @ErrorCall@: server options that resource-pool
--- rejects, such as 'Database.Memcache.Server.soNumResources' smaller than
+-- 'IOException' from the network and those below. Settings the client can't
+-- use throw an @ErrorCall@: server options that resource-pool rejects, such
+-- as 'Database.Memcache.Server.soNumResources' smaller than
 -- 'Database.Memcache.Server.soNumStripes' with resource-pool 0.4 or later,
 -- when a client is created, and a Unix socket path too long for the system,
 -- when an operation connects to it.
@@ -46,6 +44,10 @@ data MemcacheError
     | ClientError ClientError
     -- | Errors occurring communicating with Memcached server.
     | ProtocolError ProtocolError
+    -- | ElastiCache discovery failed (see
+    -- 'Database.Memcache.ElastiCacheClient.newClient'). Any text from the
+    -- endpoint in the message is already escaped and cut.
+    | DiscoveryError String
     deriving (Eq, Show)
 
 instance Exception MemcacheError where
@@ -55,6 +57,8 @@ instance Exception MemcacheError where
         "memcache client error: " <> describeClientError e
     displayException (ProtocolError e) =
         "memcached protocol error: " <> describeProtocolError e
+    displayException (DiscoveryError m) =
+        "ElastiCache discovery failed: " <> m
 
 -- | Errors that occur on the client.
 data ClientError

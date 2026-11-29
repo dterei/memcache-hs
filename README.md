@@ -81,10 +81,7 @@ main = do
 
 Keys and values are strict `ByteString`s. Misses are returned as `Nothing`,
 while unexpected failures are thrown as a `MemcacheError` or a network
-`IOException`. ElastiCache's `newClient` (see
-[Amazon ElastiCache](#amazon-elasticache)) also throws a `StringException`,
-from `UnliftIO.Exception`, when discovery fails on the configuration
-endpoint's reply, such as an error reply or a configuration it can't use.
+`IOException`.
 Settings the client can't use throw an `ErrorCall` instead: server options
 that resource-pool rejects, such as `soNumResources` smaller than
 `soNumStripes` with resource-pool 0.4 or later, when the client is created,
