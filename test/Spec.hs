@@ -532,6 +532,18 @@ main = hspec $ do
       withClient [MR "VA 1 f0 c1 O0\r\na\r\n", Noop, MR "VA 1 f0 c1 O2\r\na\r\n", MR "MN\r\n"] $ \client ->
         Client.getMany client ["key", "other", "key"] `shouldReturn` [("key", ("a", 0, 1)), ("key", ("a", 0, 1))]
 
+    -- A server's sid hashes its host and port, so two servers can have the
+    -- same sid. They are still two servers, and each gets its own keys.
+    -- Where the requests went is checked first, as the batch fails if both
+    -- keys go to one server.
+    it "sends each server its own keys when their sids are equal" $
+      withSameSidClient [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $
+        \a b client -> do
+          result <- tryIO (Client.getMany client ["a1", "b1"])
+          mockRequests a `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+          mockRequests b `shouldReturn` ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"]
+          result `shouldBe` Right [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
     -- A batch is written whole before its replies are read, so it must be
     -- small enough that the replies can't fill the socket buffers first,
     -- which would leave both ends blocked until the attempt runs out of
@@ -732,6 +744,14 @@ main = hspec $ do
             , "ms a1 1 F0 T0 MS c O0\r\nx\r\n", "ms a2 1 F0 T0 MS c O2\r\nz\r\n", "mn\r\n" ]
           mockRequests b `shouldReturn` ["version\r\n", "ms b1 1 F0 T0 MS c O1\r\ny\r\n", "mn\r\n"]
 
+    -- As for getMany, two servers with the same sid each get their own pairs.
+    it "sends each server its own pairs when their sids are equal" $
+      withSameSidClient [MR "HD c1 O0\r\n", MR "MN\r\n"] [MR "HD c2 O1\r\n", MR "MN\r\n"] $ \a b client -> do
+        result <- tryIO (Client.setMany client [("a1", "x", 0, 0), ("b1", "y", 0, 0)])
+        mockRequests a `shouldReturn` ["version\r\n", "ms a1 1 F0 T0 MS c O0\r\nx\r\n", "mn\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "ms b1 1 F0 T0 MS c O1\r\ny\r\n", "mn\r\n"]
+        result `shouldBe` Right [("a1", 1), ("b1", 2)]
+
     it "checks every key before sending anything" $
       withServerAndClient [MR "HD c1 O0\r\n", MR "MN\r\n"] $ \server client -> do
         Client.setMany client [("key", "v", 0, 0), (C.replicate 251 'a', "v", 0, 0)]
@@ -803,6 +823,14 @@ main = hspec $ do
         Client.deleteMany client ["a1", "b1"] `shouldReturn` ()
         mockRequests a `shouldReturn` ["version\r\n", "md a1 O0\r\n", "mn\r\n"]
         mockRequests b `shouldReturn` ["version\r\n", "md b1 O1\r\n", "mn\r\n"]
+
+    -- As for getMany, two servers with the same sid each get their own keys.
+    it "sends each server its own keys when their sids are equal" $
+      withSameSidClient [MR "HD O0\r\n", MR "MN\r\n"] [MR "HD O1\r\n", MR "MN\r\n"] $ \a b client -> do
+        result <- tryIO (Client.deleteMany client ["a1", "b1"])
+        mockRequests a `shouldReturn` ["version\r\n", "md a1 O0\r\n", "mn\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "md b1 O1\r\n", "mn\r\n"]
+        result `shouldBe` Right ()
 
     -- As for getMany, a batch holds at most 256 requests.
     it "closes a batch once it holds 256 requests" $ do
@@ -2666,6 +2694,27 @@ main = hspec $ do
       optionFields Client.defaultOptions `shouldBe` optionFields Client.def
 
   describe "clusters" $ do
+    -- A server's sid hashes its host and port, so two servers can have the
+    -- same sid, as a record update gives them here. They are still different
+    -- servers, ordered by host and then port.
+    it "tells servers apart by host and port when their sids are equal" $ do
+      let server host port = Server.newServerDefault Server.defaultServerOptions (ServerSpec host port Auth.NoAuth)
+          withSid n s = s { Server.sid = n }
+      a <- withSid 2 <$> server "cache1.example" "11211"
+      b <- withSid 2 <$> server "cache2.example" "11211"
+      c <- withSid 2 <$> server "cache1.example" "11212"
+      d <- withSid 1 <$> server "cache9.example" "11211"
+      [a == b, a == c, b == c] `shouldBe` [False, False, False]
+      [compare a b, compare a c, compare c b] `shouldBe` [LT, LT, LT]
+      -- A lower sid still comes first, whatever the host, and another sid
+      -- makes another server, even with the same host and port.
+      compare d a `shouldBe` LT
+      (withSid 1 a == a, compare (withSid 1 a) a) `shouldBe` (False, LT)
+      -- Servers made for the same host and port are equal.
+      e <- server "cache1.example" "11211"
+      e' <- server "cache1.example" "11211"
+      (e == e', compare e e') `shouldBe` (True, EQ)
+
     it "fails over to another server once one is marked dead" $
       withMockMemcached supportedVersion [MR "VA 1 f0 c1\r\nA\r\n", CloseConnection, CloseConnection] $ \a ->
       withMockMemcached supportedVersion [MR "VA 1 f0 c1\r\nB\r\n", CloseConnection, CloseConnection] $ \b -> do
@@ -3895,6 +3944,23 @@ withTwoServerClient as bs action =
   where
     -- Servers compare equal when they are for the same host and port.
     serversFor specs = toList <$> (Cluster.getServers =<< Client.newClient specs Client.def)
+
+-- | Like 'withTwoServerClient', but the client gives both servers the same
+-- sid, as two servers whose hosts and ports hash alike would have. The router
+-- tells the servers apart by their ports.
+withSameSidClient
+  :: [MockResponse] -> [MockResponse]
+  -> (MockServer -> MockServer -> Client.Client -> IO a) -> IO a
+withSameSidClient as bs action =
+  withMockMemcached supportedVersion as $ \a ->
+  withMockMemcached supportedVersion bs $ \b -> do
+    let sameSid opts specs = map (\s -> s { Server.sid = 0 }) <$> mapM (Server.newServerDefault opts) specs
+        route cluster key =
+          let port = show (mockPort (if "a" `B.isPrefixOf` key then a else b))
+          in find ((== port) . Server.serverPort) <$> Cluster.getServers cluster
+    client <- Client.newClient [mockServerSpec a, mockServerSpec b]
+      Client.def { Client.optsServerSpecsToServers = sameSid, Client.optsGetServerForKey = route }
+    action a b client
 
 -- | Run an action with a client, made with the given options, whose only
 -- server is at a port that is bound but never listened on, so that every

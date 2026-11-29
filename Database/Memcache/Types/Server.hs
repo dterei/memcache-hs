@@ -21,15 +21,18 @@ import           Database.Memcache.Socket       (Connection)
 import           Database.Memcache.Types        (Authentication)
 
 import           Data.IORef
+import           Data.Ord                       (comparing)
 import           Data.Pool                      (Pool)
 import           Data.Time.Clock.POSIX          (POSIXTime)
 import           Network.Socket                 (HostName, ServiceName)
 
 -- | Memcached server connection.
 data Server = Server {
-        -- | Hash of the server's host and port, which the 'Eq' and 'Ord'
-        -- instances compare. Only the deprecated @legacyServerForKey@ routes
-        -- keys by this value; see "Database.Memcache.Cluster".
+        -- | Hash of the server's host and port. The 'Eq' and 'Ord' instances
+        -- compare it first, and then the host and port, so two servers whose
+        -- hashes collide are still different servers. Only the deprecated
+        -- @legacyServerForKey@ routes keys by this value; see
+        -- "Database.Memcache.Cluster".
         sid    :: {-# UNPACK #-} !Int,
         -- | Connection pool to server. It holds slots rather than
         -- connections, so that waiting for a free slot is all a request does
@@ -63,8 +66,20 @@ instance Show Server where
   show Server{..} =
     "Server [" ++ show sid ++ "] " ++ addr ++ ":" ++ show port
 
+-- | Servers are equal when they have the same host, port and @sid@, whatever
+-- their pools, credentials and failure state. @newServerDefault@ sets @sid@
+-- to a hash of the host and port, so the servers it makes for the same host
+-- and port are equal, even for different clients; a custom
+-- @optsServerSpecsToServers@ can set it to anything.
 instance Eq Server where
-    (==) x y = sid x == sid y
+    x == y = comparedFields x == comparedFields y
 
+-- | Servers are ordered by @sid@, then by host, then by port.
 instance Ord Server where
-    compare x y = compare (sid x) (sid y)
+    compare = comparing comparedFields
+
+-- | What the 'Eq' and 'Ord' instances compare. The 'sid' comes first, so
+-- servers whose hashes differ keep the order they had when the instances
+-- compared nothing else.
+comparedFields :: Server -> (Int, HostName, ServiceName)
+comparedFields s = (sid s, addr s, port s)
