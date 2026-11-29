@@ -13,12 +13,14 @@ module Database.Memcache.Util (
         maxValueLength,
         note,
         readDecimal,
+        toMicroseconds,
         withDetail
     ) where
 
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.Char (isAscii, isPrint, showLitChar)
+import Data.Time.Clock (NominalDiffTime)
 
 -- | Turn a 'Nothing' into an error.
 note :: e -> Maybe a -> Either e a
@@ -42,6 +44,11 @@ readDecimal input
         | otherwise -> go (n * 10 + digit) rest'
         where digit = fromIntegral (byte - 0x30)
     (limit, lastDigit) = maxBound `quotRem` 10
+
+-- | A duration in the microseconds that @threadDelay@ and @timeout@ take,
+-- rounded up, so that a positive duration never becomes 0.
+toMicroseconds :: NominalDiffTime -> Int
+toMicroseconds d = ceiling (d * 1000000)
 
 -- | Append a detail, which may hold bytes a server sent, keeping the message
 -- on one line of ASCII: characters outside printable ASCII and backslashes are

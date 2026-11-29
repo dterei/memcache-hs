@@ -212,7 +212,7 @@ routingSpec = do
       -- Every live server gets keys.
       length (nub byName) `shouldBe` 7
 
-    it "isAlive counts a failed server as down until optsDeadRetryDelay has passed" $ do
+    it "isAlive counts a failed server as down until optsDeadTimeout has passed" $ do
       -- The cluster's delay is an hour, and the default 1.5 s.
       cluster <- clusterOf (scenarioServers "host4")
       server <- serverNamed cluster "cache3.example.com:11211"
@@ -418,7 +418,7 @@ legacyServers = do
 clusterOf :: [(String, Int, Int)] -> IO Cluster
 clusterOf servers =
   newCluster [ServerSpec host (show port) NoAuth | (host, port, _) <- servers]
-    Client.def { optsDeadRetryDelay = 3600000 }
+    Client.def { optsDeadTimeout = 3600 }
 
 -- | The server the cluster's default router picks for a key, as host:port.
 route :: Cluster -> Key -> IO (Maybe String)

@@ -1111,7 +1111,7 @@ main = hspec $ do
     -- ready.
     it "fails the server over a SERVER_ERROR on the stats reply's first line" $
       withServerAndClientOpts
-        Client.def { Client.optsServerRetries = 0, Client.optsDeadRetryDelay = 60000 }
+        Client.def { Client.optsServerRetries = 0, Client.optsDeadTimeout = 60 }
         [MR "SERVER_ERROR x\r\n"] $ \_ client -> do
         Client.stats client Nothing `shouldThrow` isServerError
         Client.get client "key" `shouldThrow` (== ClientError NoServersReady)
@@ -1123,7 +1123,7 @@ main = hspec $ do
     it "fails the server over a dump that keys' line breaks take over the entry limit" $ do
       let item = "ITEM k" <> B.concat (replicate 90 "\nx") <> " [1 b; 0 s]\r\n"
       withServerAndClientOpts
-        (slowStats Client.def { Client.optsServerRetries = 0, Client.optsDeadRetryDelay = 60000 })
+        (slowStats Client.def { Client.optsServerRetries = 0, Client.optsDeadTimeout = 60 })
         [MR (B.concat (replicate 2900 item) <> "END\r\n")] $ \_ client -> do
         Client.stats client (Just "cachedump 1 0") `shouldThrow` isBadLength
         Client.get client "key" `shouldThrow` (== ClientError NoServersReady)
@@ -1352,16 +1352,16 @@ main = hspec $ do
 
   describe "retries and failover" $ do
     let fast = Client.def
-          { Client.optsServerTimeout = 300
-          , Client.optsFailRetryDelay = 10
-          , Client.optsDeadRetryDelay = 300
+          { Client.optsTimeout = 0.3
+          , Client.optsRetryDelay = 0.01
+          , Client.optsDeadTimeout = 0.3
           }
         -- A server marked dead stays dead for the rest of the test.
-        fastStaysDead = fast { Client.optsDeadRetryDelay = 60000 }
+        fastStaysDead = fast { Client.optsDeadTimeout = 60 }
         -- Options for the attempts helper below. Each attempt fails as soon
         -- as the mock drops its connection; its 5 s are only so that a slow
         -- machine can't turn the drop into a timeout.
-        dropping = fastStaysDead { Client.optsServerTimeout = 5000 }
+        dropping = fastStaysDead { Client.optsTimeout = 5 }
         withRetries n = dropping { Client.optsServerRetries = n }
         -- Up to three connections to the server, rather than one.
         threeConnections opts = opts
@@ -1575,7 +1575,7 @@ main = hspec $ do
     -- reads. The mock serves one connection at a time: it answers that
     -- thread once it has sent the late reply, 250 ms after the get gives up.
     it "doesn't hand the connection of a request that timed out to a waiting thread" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 }
         [DelayMS 750 (MR "VA 3 f9 c9\r\nold\r\n"), MR "VA 3 f2 c7\r\nfoo\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           timingOut <- async $ Client.get client "key"
@@ -1644,17 +1644,17 @@ main = hspec $ do
     -- An attempt that runs out of time before it holds a slot never reached
     -- the server, so unlike a server failure it closes no idle connection.
     -- With one stripe, an attempt waits only while every slot is taken, so
-    -- none is idle then. But with optsServerTimeout = 0, every attempt runs
+    -- none is idle then. But with optsTimeout = 0, every attempt runs
     -- out of time before it starts. Here the client with that timeout shares
     -- the server with one that has left a connection idle in the pool. If
-    -- optsServerTimeout = 0 is ever given another meaning, this test needs
+    -- optsTimeout = 0 is ever given another meaning, this test needs
     -- another way to reach that path.
     it "doesn't close the idle connections when a request runs out of time before it gets one" $
       withServerAndClientOpts fastStaysDead [Noop] $ \_ client -> do
         servers <- Cluster.getServers client
         [s] <- return (toList servers)
         idle <- Server.withSocket s return
-        impatient <- Client.newClient [] fastStaysDead { Client.optsServerTimeout = 0 }
+        impatient <- Client.newClient [] fastStaysDead { Client.optsTimeout = 0 }
         Client.get (Cluster.setServers impatient (Right servers)) "key"
           `shouldThrow` (== ClientError Timeout)
         readIORef (Server.failed s) `shouldReturn` 0
@@ -1747,7 +1747,7 @@ main = hspec $ do
     -- the connection, and its only attempt marks the server dead. With a new
     -- 1 s once it had the connection, it would get the reply.
     it "counts the wait for the connection towards the attempt's timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 }
         [DelayMS 800 (MR "HD\r\n")] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1770,7 +1770,7 @@ main = hspec $ do
     -- marks the server dead. The mock may read the batch's mn once that
     -- reply is sent.
     it "counts the wait for the connection towards the timeout of a batch's first reply" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 }
         [DelayMS 800 (MR "VA 1 c1 O0\r\na\r\n"), MR "MN\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1808,7 +1808,7 @@ main = hspec $ do
           ["md one O0\r\n", "md two O1\r\n", "md three O2\r\n"])
       ] $ \(operation, run, replies, requests) ->
       it ("gives each reply to a " <> operation <> " batch a timeout of its own") $
-        withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+        withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 }
           (map (DelayMS 200 . MR) (replies ++ ["MN\r\n"])) $ \server client -> do
             [s] <- toList <$> Cluster.getServers client
             run client
@@ -1823,7 +1823,7 @@ main = hspec $ do
     -- the mock reading, so the attempt times out rather than reading the end
     -- of the connection.
     it "times out a batch whose next reply never comes, a timeout after the reply before it" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 }
         [DelayMS 200 (MR "VA 1 c1 O0\r\na\r\n"), Noop, Noop, Noop] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           start <- getMonotonicTime
@@ -1839,7 +1839,7 @@ main = hspec $ do
     -- a byte at a time, 250 ms apart, as the mock reads each of the batch's
     -- later requests: it would take 1 s, twice the reply's 500 ms.
     it "times out a batch reply that trickles in for longer than its timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 }
         (MR "VA 4 c1 O0\r\n" : replicate 3 (DelayMS 250 (MR "x")) ++ [DelayMS 250 (MR "x\r\nMN\r\n")]) $
         \_ client ->
           timeout 5000000 (Client.getMany client ["one", "two", "three", "four"])
@@ -1850,7 +1850,7 @@ main = hspec $ do
     -- thread holds for 800 ms. The second attempt starts 1 s later, gets the
     -- connection, and the mock drops it.
     it "marks a server dead when a wait timeout is followed by a server failure" $
-      withServerAndClientOpts fastStaysDead { Client.optsFailRetryDelay = 1000 }
+      withServerAndClientOpts fastStaysDead { Client.optsRetryDelay = 1 }
         [CloseConnection] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1868,7 +1868,7 @@ main = hspec $ do
     -- touch has given up. The second attempt starts 300 ms later and times
     -- out waiting. A touch can be sent again; a delete would not be.
     it "doesn't mark a server dead when a server failure is followed by a wait timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsFailRetryDelay = 300 }
+      withServerAndClientOpts fastStaysDead { Client.optsRetryDelay = 0.3 }
         [DelayMS 300 CloseConnection, MR "HD\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           touching <- async $ Client.touch client "key" 0
@@ -1893,7 +1893,7 @@ main = hspec $ do
     -- the server isn't marked dead. A touch can be sent again; a delete
     -- would not be.
     it "doesn't mark a server dead when retries clear a burst queued for its only connection" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerTimeout = 600 }
+      withServerAndClientOpts fastStaysDead { Client.optsTimeout = 0.6 }
         (repeat (DelayMS 90 (MR "HD\r\n"))) $ \_ client -> do
           results <- mapConcurrently
             (\i -> try @MemcacheError (Client.touch client (C.pack (show i)) 0)) [1 .. 8 :: Int]
@@ -1912,7 +1912,7 @@ main = hspec $ do
         ([DelayMS 300 CloseConnection] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1930,7 +1930,7 @@ main = hspec $ do
         ([Noop] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1955,7 +1955,7 @@ main = hspec $ do
         , authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"] ] $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec] Client.def
-            { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000
+            { Client.optsServerRetries = 0, Client.optsTimeout = 3
             , Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 2 } }
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1982,7 +1982,7 @@ main = hspec $ do
         , MR "CLIENT_ERROR unauthenticated\r\n", MR "CLIENT_ERROR authentication failure\r\n" ] $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -2097,7 +2097,7 @@ main = hspec $ do
       it ("retries " <> name <> " whose connection was refused") $
         withBoundSocketReuseAddr loopbackAddress $ \port -> do
           let spec = ServerSpec "127.0.0.1" (show port) Auth.NoAuth
-          client <- Client.newClient [spec] fastStaysDead { Client.optsFailRetryDelay = 500 }
+          client <- Client.newClient [spec] fastStaysDead { Client.optsRetryDelay = 0.5 }
           running <- async $ run client
           threadDelay 100000
           withMockMemcachedAt supportedVersion (atPort port loopbackAddress) [MR reply] $ \server -> do
@@ -2337,6 +2337,22 @@ main = hspec $ do
         cancel interrupted
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
 
+    -- soKeepAlive is in seconds: the pool closes a connection once it has
+    -- been idle that long, up to a second later.
+    it "closes a connection that has been idle for soKeepAlive" $
+      withSilentListener $ \port idleClosed firstClosed -> do
+        let opts = Client.def
+              { Client.optsServerOptions = Client.defaultServerOptions { Client.soKeepAlive = 0.5 } }
+        client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth] opts
+        [s] <- toList <$> Cluster.getServers client
+        start <- getMonotonicTime
+        Server.withSocket s (const (return ()))
+        timeout 5000000 (takeMVar firstClosed) `shouldReturn` Just ()
+        end <- getMonotonicTime
+        (end - start) `shouldSatisfy` (>= 0.5)
+        idleClosed `shouldReturn` 1
+        keepReachable client
+
     -- A failed attempt closes the server's idle connections. A cancel that
     -- arrives meanwhile must end the operation, not be lost so that it
     -- retries, and must not leave any of them open. Here a listener takes
@@ -2354,8 +2370,8 @@ main = hspec $ do
       withOpenFiles 1100 $ replicateM_ 3 $ withSilentListener $ \port idleClosed firstClosed -> do
         let idle = 500
             opts = Client.def
-              { Client.optsServerTimeout = 200
-              , Client.optsFailRetryDelay = 3000
+              { Client.optsTimeout = 0.2
+              , Client.optsRetryDelay = 3
               , Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = idle + 1 } }
         client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth] opts
         [s] <- toList <$> Cluster.getServers client
@@ -2807,7 +2823,7 @@ main = hspec $ do
           config = "CONFIG cluster 0 " <> C.pack (show (B.length body)) <> "\r\n"
             <> body <> "\r\nEND\r\n"
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
-        EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+        EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
           (== DiscoveryError "Not a valid URI: memcached://bad{host:11211")
 
     prop "never echoes the password of an invalid URI" $
@@ -2947,14 +2963,14 @@ main = hspec $ do
     -- so these compare the fields that can be compared.
     let serverFields so = (Client.soNumResources so, Client.soNumStripes so, Client.soKeepAlive so)
         optionFields o =
-          ( Client.optsServerRetries o, Client.optsFailRetryDelay o
-          , Client.optsDeadRetryDelay o, Client.optsServerTimeout o
+          ( Client.optsServerRetries o, Client.optsRetryDelay o
+          , Client.optsDeadTimeout o, Client.optsTimeout o
           , serverFields (Client.optsServerOptions o) )
 
     it "have the documented values" $ do
       Client.defaultServerSpec `shouldBe` Client.ServerSpec "127.0.0.1" "11211" Client.NoAuth
       serverFields Client.defaultServerOptions `shouldBe` (1, 1, 300)
-      optionFields Client.defaultOptions `shouldBe` (1, 200, 1500, 750, (1, 1, 300))
+      optionFields Client.defaultOptions `shouldBe` (1, 0.2, 1.5, 0.75, (1, 1, 300))
 
     it "are the values def gives" $ do
       Client.defaultServerSpec `shouldBe` Client.def
@@ -3090,7 +3106,7 @@ main = hspec $ do
       withMockMemcached supportedVersion [DelayMS 5000 (MR "OK\r\n")] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b -> do
         client <- Client.newClient [mockServerSpec a, mockServerSpec b]
-          Client.def { Client.optsServerTimeout = 10000 }
+          Client.def { Client.optsTimeout = 10 }
         flushing <- async $ Client.flush client Nothing
         waitForRequests a 2 `shouldReturn` ["version\r\n", "flush_all\r\n"]
         cancel flushing
@@ -3155,7 +3171,7 @@ main = hspec $ do
       withLocalhostAddresses $ \first later ->
       withBoundSocket first $ \port -> do
         let spec = ServerSpec "localhost" (show port) Auth.NoAuth
-        refused <- Client.newClient [spec] oneAttempt { Client.optsServerTimeout = 10000 }
+        refused <- Client.newClient [spec] oneAttempt { Client.optsTimeout = 10 }
         withBoundSocketReuseAddr (atPort port later) $ \_ ->
           Client.get refused "key" `shouldThrow` isDoesNotExistError
         withMockMemcachedAt supportedVersion (atPort port later) [MR "VA 3 f2 c7\r\nfoo\r\n"] $ \_ -> do
@@ -3210,7 +3226,7 @@ main = hspec $ do
       withFullListener first $ \port stopListening ->
       withMockMemcachedAt supportedVersion (atPort port later) [MR "VA 3 f2 c7\r\nfoo\r\n"] $ \server -> do
         impatient <- Client.newClient [localhostSpec server Auth.NoAuth]
-          oneAttempt { Client.optsServerTimeout = 300 }
+          oneAttempt { Client.optsTimeout = 0.3 }
         Client.get impatient "key" `shouldThrow` (== ClientError Timeout)
         mockRequests server `shouldReturn` []
         stopListening
@@ -3279,14 +3295,14 @@ main = hspec $ do
           ] $ \(problem, bytes) ->
       it ("gives up on a config reply " <> problem) $
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", Repeat bytes] $ \cfg ->
-          EC.newClient Client.def { Client.optsServerTimeout = 10000 } hour (endpoint cfg)
+          EC.newClient Client.def { Client.optsTimeout = 10 } (endpoint cfg) hour
             `shouldThrow` isBadLength
 
     it "discovers nodes with the config command" $
       withMockMemcached supportedVersion [MR "VA 3 f0 c1\r\nfoo\r\n"] $ \node -> do
         let config = "CONFIG cluster 0 " <> nodeList "1" [node] <> "END\r\n"
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config] $ \cfg -> do
-          client <- EC.newClient Client.def hour (endpoint cfg)
+          client <- EC.newClient Client.def (endpoint cfg) hour
           Client.get client "key" `shouldReturn` Just ("foo", 0, 1)
           -- The connection's own version check, then discovery's.
           waitForRequests cfg 3 `shouldReturn`
@@ -3302,7 +3318,7 @@ main = hspec $ do
       withMockServer [MR "VA 3 f0 c1\r\nfoo\r\n"] $ \node -> do
         let value = "VALUE AmazonElastiCache:cluster 0 " <> nodeList "1" [node] <> "END\r\n"
         withMockServer [MR "VERSION 1.4.5\r\n", MR value, Noop] $ \cfg -> do
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg))
+          timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour)
             `shouldThrow` versionRefused "VERSION 1.4.5"
           mockRequests cfg `shouldReturn` ["version\r\n"]
           mockRequests node `shouldReturn` []
@@ -3312,7 +3328,7 @@ main = hspec $ do
       withMockServer [MR "VERSION 1.6.9\r\n", MR "HD c1\r\n"] $ \node -> do
         let config = "CONFIG cluster 0 " <> nodeList "1" [node] <> "END\r\n"
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config] $ \cfg -> do
-          client <- EC.newClient Client.def hour (endpoint cfg)
+          client <- EC.newClient Client.def (endpoint cfg) hour
           Client.set client "key" injection 0 0 `shouldThrow` versionRefused "VERSION 1.6.9"
           mockRequests node `shouldReturn` ["version\r\n"]
 
@@ -3324,7 +3340,7 @@ main = hspec $ do
       withMockMemcached supportedVersion [MR "VA 3 f0 c1\r\nfoo\r\n"] $ \node -> do
         let value = "VALUE AmazonElastiCache:cluster 0 " <> nodeList "1" [node] <> "END\r\n"
         withMockMemcached supportedVersion [MR "VERSION 1.4.5\r\n", MR value] $ \cfg -> do
-          client <- EC.newClient Client.def hour (endpoint cfg)
+          client <- EC.newClient Client.def (endpoint cfg) hour
           Client.get client "key" `shouldReturn` Just ("foo", 0, 1)
           waitForRequests cfg 3 `shouldReturn`
             ["version\r\n", "version\r\n", "get AmazonElastiCache:cluster\r\n"]
@@ -3341,7 +3357,7 @@ main = hspec $ do
       ] $ \(version, request) ->
       it ("asks an endpoint at version " <> version <> " with " <> request) $
         withMockMemcached supportedVersion [MR ("VERSION " <> C.pack version <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+          timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
             (== DiscoveryError "Configuration endpoint replied: ERROR")
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", C.pack request <> "\r\n"]
 
@@ -3354,7 +3370,7 @@ main = hspec $ do
       ] $ \(line, request) ->
       it ("reads the version reply " <> show line) $
         withMockMemcached supportedVersion [MR (C.pack line <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+          timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
             (== DiscoveryError "Configuration endpoint replied: ERROR")
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", C.pack request <> "\r\n"]
 
@@ -3364,24 +3380,24 @@ main = hspec $ do
       ["ERROR", "VERSION 1.6.", "VERSION 1.6.12 extra", "VERSION 1.6.12-"] $ \line ->
       it ("rejects the version reply " <> show line) $
         withMockMemcached supportedVersion [MR (C.pack line <> "\r\n"), Noop] $ \cfg -> do
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+          timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
             (== DiscoveryError ("Unrecognized version reply: " <> line))
           mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n"]
 
     it "reads a version of up to 64 bytes" $ do
       let versionOf n = "VERSION 1.6.12-" <> C.replicate (n - 7) 'a'
       withMockMemcached supportedVersion [MR (versionOf 64 <> "\r\n"), MR "ERROR\r\n", Noop] $ \cfg -> do
-        timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+        timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
           (== DiscoveryError "Configuration endpoint replied: ERROR")
         mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", "config get cluster\r\n"]
       withMockMemcached supportedVersion [MR (versionOf 65 <> "\r\n"), Noop] $ \cfg -> do
-        timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+        timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
           (== DiscoveryError ("Unrecognized version reply: " <> C.unpack (versionOf 65)))
         mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n"]
 
     -- Reading a version of 32,000 numbers took seconds, which the time limit
     -- can't interrupt where asynchronous exceptions are masked, as in a
-    -- bracket's acquire: there newClient overran optsServerTimeout, and with
+    -- bracket's acquire: there newClient overran optsTimeout, and with
     -- the configuration sent along with the version, it returned a client.
     -- Now discovery reads no version longer than 64 bytes, so it fails at once.
     forM_
@@ -3394,7 +3410,7 @@ main = hspec $ do
       it ("fails at once on a long version reply" <> how) $
         withMockMemcached supportedVersion [reply, Noop, Noop] $ \cfg -> do
           begin <- getMonotonicTime
-          run (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow` \err ->
+          run (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow` \err ->
             "ElastiCache discovery failed: Unrecognized version reply: VERSION 1.1.1."
               `isPrefixOf` displayException (err :: MemcacheError)
           elapsed <- subtract begin <$> getMonotonicTime
@@ -3418,7 +3434,7 @@ main = hspec $ do
             config = "CONFIG cluster 0 " <> C.pack (show (B.length body)) <> "\r\n"
               <> body <> "\r\nEND\r\n"
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
-          EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+          EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
             (== DiscoveryError expected)
 
     -- Other hosts change the node in other ways. "/" or "?" ends the host,
@@ -3437,7 +3453,7 @@ main = hspec $ do
         let node = host <> "|10.0.0.1|" <> port
         it ("won't take the node " <> show node) $
           withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" [node]), Noop] $ \cfg ->
-            EC.newClient Client.def hour (endpoint cfg) `shouldThrow` (== DiscoveryError
+            EC.newClient Client.def (endpoint cfg) hour `shouldThrow` (== DiscoveryError
               ("Node is not a plain host and port: memcached://" <> C.unpack host <> ":" <> C.unpack port))
 
     -- An error reply is one line with no END line after it, and memcached
@@ -3448,7 +3464,7 @@ main = hspec $ do
       forM_ ["ERROR", "CLIENT_ERROR bad command line format", "SERVER_ERROR out of memory"] $ \reply ->
         it ("throws at once when " <> C.unpack request <> " gets " <> reply) $
           withMockMemcached supportedVersion [MR ("VERSION " <> version <> "\r\n"), MR (C.pack reply <> "\r\n"), Noop] $ \cfg -> do
-            timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+            timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
               (== DiscoveryError ("Configuration endpoint replied: " <> reply))
             mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", request <> "\r\n"]
 
@@ -3457,19 +3473,19 @@ main = hspec $ do
     -- error line is reported, not the closed connection.
     it "reports an error reply even when the endpoint then closes the connection" $
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR "ERROR\r\n"] $ \cfg ->
-        timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+        timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
           (== DiscoveryError "Configuration endpoint replied: ERROR")
 
     -- A miss is END alone, so the reply's first line is also its last.
     it "reports a missing cluster key when discovery's version request gets a version before 1.4.14" $
       withMockMemcached supportedVersion [MR "VERSION 1.4.5\r\n", MR "END\r\n", Noop] $ \cfg ->
-        timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow`
+        timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow`
           (== DiscoveryError "Unrecognized number of lines: 1")
 
     it "fails when the options make no server for the endpoint" $
       withMockMemcached "1.6.12" [] $ \cfg -> do
         let opts = Client.def { Client.optsServerSpecsToServers = \_ _ -> pure [] }
-        EC.newClient opts hour (endpoint cfg) `shouldThrow` (== DiscoveryError "No servers were found")
+        EC.newClient opts (endpoint cfg) hour `shouldThrow` (== DiscoveryError "No servers were found")
 
     -- The endpoint's text goes into these errors escaped, and cut to its
     -- first 200 characters, so that it can't break the lines of a log, and
@@ -3486,7 +3502,7 @@ main = hspec $ do
       ] $ \(what, reply, expected) ->
       it ("escapes and shortens the endpoint's text in the error for " <> what) $
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", reply, Noop] $ \cfg ->
-          timeout 5000000 (EC.newClient Client.def hour (endpoint cfg)) `shouldThrow` \err ->
+          timeout 5000000 (EC.newClient Client.def (endpoint cfg) hour) `shouldThrow` \err ->
             err == DiscoveryError expected
               && displayException err == "ElastiCache discovery failed: " <> expected
 
@@ -3496,7 +3512,7 @@ main = hspec $ do
     forM_ [("empty", []), ("only spaces", ["  "])] $ \(what, entries) ->
       it ("rejects a config whose node line is " <> what) $
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" entries), Noop] $ \cfg ->
-          EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+          EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
             (== DiscoveryError "Configuration lists no nodes")
 
     -- Two spaces between nodes make an empty entry, as the line is split at
@@ -3505,7 +3521,7 @@ main = hspec $ do
     it "rejects a config that lists an empty node" $ do
       let config = configListing "1" ["a|10.0.0.1|1", "", "b|10.0.0.2|2"]
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
-        EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+        EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
           (== DiscoveryError "Configuration lists an empty node")
 
     -- ElastiCache allows far fewer nodes in a cluster. A config reply of
@@ -3515,7 +3531,7 @@ main = hspec $ do
     it "takes a config listing 1,000 nodes, but not 1,001" $ do
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" (manyNodes 1000))] $ \cfg ->
         withDiscovery Client.def $ \opts _ made -> do
-          client <- EC.newClient opts hour (endpoint cfg)
+          client <- EC.newClient opts (endpoint cfg) hour
           length <$> Cluster.getServers client `shouldReturn` 1000
           -- newClient called the server constructor for the endpoint and for
           -- each node. As start is never run, the refresh thread is held at
@@ -3528,7 +3544,7 @@ main = hspec $ do
           waitFor 1002 (length <$> made) `shouldReturn` 1002
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" (manyNodes 1001)), Noop] $ \cfg ->
         withDiscovery Client.def $ \opts _ made -> do
-          EC.newClient opts hour (endpoint cfg) `shouldThrow`
+          EC.newClient opts (endpoint cfg) hour `shouldThrow`
             (== DiscoveryError "Configuration lists 1001 nodes, over the limit of 1000")
           filter (/= [mockServerSpec cfg]) <$> made `shouldReturn` []
 
@@ -3537,7 +3553,7 @@ main = hspec $ do
     -- be parsed, and the count fails first.
     it "counts the nodes before parsing any of them" $
       withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR (configListing "1" ("bad" : manyNodes 1000)), Noop] $ \cfg ->
-        EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+        EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
           (== DiscoveryError "Configuration lists 1001 nodes, over the limit of 1000")
 
     -- A node listed twice would get a second server, which its keys would
@@ -3550,7 +3566,7 @@ main = hspec $ do
             config = configListing "1" [node a "127.0.0.1", node b "127.0.0.1", node a "10.0.0.2"]
         withMockMemcached "1.6.12" [MR "VERSION 1.6.12\r\n", MR config, Noop] $ \cfg ->
           withDiscovery Client.def $ \opts _ made -> do
-            EC.newClient opts hour (endpoint cfg) `shouldThrow`
+            EC.newClient opts (endpoint cfg) hour `shouldThrow`
               (== DiscoveryError ("Node listed twice: 127.0.0.1:" <> show (mockPort a)))
             filter (/= [mockServerSpec cfg]) <$> made `shouldReturn` []
 
@@ -3562,7 +3578,7 @@ main = hspec $ do
       it ("reads the configuration version " <> show version) $
         withMockMemcached "1.6.12"
             [MR "VERSION 1.6.12\r\n", MR (configListing version ["127.0.0.1|127.0.0.1|11211"])] $ \cfg -> do
-          client <- EC.newClient Client.def hour (endpoint cfg)
+          client <- EC.newClient Client.def (endpoint cfg) hour
           length <$> Cluster.getServers client `shouldReturn` 1
 
     -- A version with anything else in it, such as a sign, a second number, a
@@ -3584,11 +3600,11 @@ main = hspec $ do
       it ("rejects the configuration version " <> show version) $
         withMockMemcached "1.6.12"
             [MR "VERSION 1.6.12\r\n", MR (configListing version ["127.0.0.1|127.0.0.1|11211"]), Noop] $ \cfg ->
-          EC.newClient Client.def hour (endpoint cfg) `shouldThrow`
+          EC.newClient Client.def (endpoint cfg) hour `shouldThrow`
             (== DiscoveryError expected)
 
     -- When a request is never answered, discovery gives up once
-    -- optsServerTimeout has passed. The limit is above the 750 ms default, so
+    -- optsTimeout has passed. The limit is above the 750 ms default, so
     -- giving up no sooner than 1 s shows that the default was not used. The
     -- extra Noop keeps the mock reading, as an endpoint that has stopped
     -- answering would, rather than closing the connection. The first request
@@ -3599,15 +3615,32 @@ main = hspec $ do
           , ("config get cluster", withMockMemcached "1.6.12", [MR "VERSION 1.6.12\r\n"]
             , ["version\r\n", "version\r\n", "config get cluster\r\n"])
           ] $ \(request, withMock, replies, requests) ->
-      it ("gives up after optsServerTimeout when the endpoint never answers " <> request) $
+      it ("gives up after optsTimeout when the endpoint never answers " <> request) $
         withMock (replies ++ [Noop, Noop]) $ \cfg -> do
           start <- getMonotonicTime
-          timeout 5000000 (EC.newClient Client.def { Client.optsServerTimeout = 1000 } hour (endpoint cfg))
+          timeout 5000000 (EC.newClient Client.def { Client.optsTimeout = 1 } (endpoint cfg) hour)
             `shouldThrow` (== ClientError Timeout)
           elapsed <- subtract start <$> getMonotonicTime
           elapsed `shouldSatisfy` (>= 1)
           -- Nothing answers the last request, so wait for the mock to record it.
           waitForRequests cfg (length requests) `shouldReturn` requests
+
+    -- The interval is in seconds. The refresh thread waits it out once the
+    -- test lets it go on, then refreshes on a new connection, whose version
+    -- check is the endpoint's fourth request.
+    it "waits the interval, in seconds, before refreshing" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (refreshTo "1" [a] ++ noReplies) $ \cfg ->
+      withDiscovery patient $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) 0.5
+        begin <- getMonotonicTime
+        start
+        waitFor True ((>= 4) . length <$> mockRequests cfg) `shouldReturn` True
+        elapsed <- subtract begin <$> getMonotonicTime
+        elapsed `shouldSatisfy` (>= 0.5)
+        take 4 <$> mockRequests cfg `shouldReturn`
+          ["version\r\n", "version\r\n", "config get cluster\r\n", "version\r\n"]
+        keepReachable client
 
     -- Each refresh opens its own connection to the endpoint, which is
     -- checked like any other. Here the endpoint reports 1.6.9 to the
@@ -3619,8 +3652,8 @@ main = hspec $ do
       withMockServer ([supported] ++ refreshTo "1" [a]
           ++ [MR "VERSION 1.6.9\r\n", MR "VERSION 1.6.9\r\n"]
           ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         waitFor 6 (length <$> mockRequests cfg) `shouldReturn` 6
         mockRequests cfg `shouldReturn` ["version\r\n", "version\r\n", "config get cluster\r\n"]
@@ -3643,8 +3676,8 @@ main = hspec $ do
           ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The first discovery and each refresh connect to the endpoint
         -- afresh, and each new connection first checks its version.
@@ -3673,8 +3706,8 @@ main = hspec $ do
           ++ refreshTo "2" [a, b]
           ++ [MR "VERSION 1.6.12\r\n", MR "SERVER_ERROR out of memory\r\n"]
           ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The first discovery and each refresh connect to the endpoint
         -- afresh, and each new connection first checks its version.
@@ -3693,7 +3726,7 @@ main = hspec $ do
     -- gets its reply, which lists b alone at a higher version, only after the
     -- limit. Had the client waited for it, it would have dropped a, and the
     -- next refresh, which connects again, would have made a's server again.
-    it "abandons a refresh slower than optsServerTimeout and runs the next one" $
+    it "abandons a refresh slower than optsTimeout and runs the next one" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
       withConcurrentMockMemcached "1.6.12"
@@ -3703,8 +3736,8 @@ main = hspec $ do
             : noReplies )
           : refreshTo "3" [a, b]
           : repeat noReplies ) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 1000 } $ \opts start made -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 1 } $ \opts start made -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         begin <- getMonotonicTime
         start
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
@@ -3724,8 +3757,8 @@ main = hspec $ do
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ [Noop] ++ refreshTo "2" [a, b] ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 300 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 0.3 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
         -- The refresh after the one that found b gets no reply either. Once
@@ -3746,8 +3779,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a]
           ++ [MR "VERSION 1.6.12\r\n", Repeat ("CONFIG cluster 0 9\r\n" <> C.replicate 4096 'x' <> "\r\n")]
           ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The refresh after the one whose reply never ends has sent its
         -- request, so that one has ended, and it may not drop the server.
@@ -3781,8 +3814,8 @@ main = hspec $ do
             ++ noReplies) $ \cfg ->
         -- With this time limit no refresh runs out of time on a slow machine,
         -- which would shift the replies.
-        withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start made -> do
-          client <- EC.newClient opts tenMs (endpoint cfg)
+        withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start made -> do
+          client <- EC.newClient opts (endpoint cfg) tenMs
           start
           waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
           -- Servers were made for a when the client was created and for b at
@@ -3810,8 +3843,8 @@ main = hspec $ do
           withMockMemcached supportedVersion [MR "OK\r\n", MR "OK\r\n"] $ \a ->
           withMockMemcached supportedVersion [MR "OK\r\n", MR "OK\r\n"] $ \b ->
           withMockMemcached supportedVersion (discoveryTo "9" [a, b] ++ discoveryTo version [a] ++ noReplies) $ \cfg ->
-          withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start made -> do
-            client <- EC.newClient opts tenMs (endpoint cfg)
+          withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start made -> do
+            client <- EC.newClient opts (endpoint cfg) tenMs
             Client.flush client Nothing
             start
             -- The refresh after the one that lists a alone has sent its
@@ -3841,8 +3874,8 @@ main = hspec $ do
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
       withMockMemcached "1.6.12" (refreshTo "5" [a] ++ refreshTo "3" [a, b] ++ refreshTo "4" [a, b] ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start made -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start made -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The refresh after the one at version 4 has sent its request, so
         -- that one has been handled.
@@ -3859,8 +3892,8 @@ main = hspec $ do
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshTo "3" [a, b] ++ refreshTo "2" [a] ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The refresh after the one at version 2 has sent its request, so
         -- that one has been handled.
@@ -3877,7 +3910,7 @@ main = hspec $ do
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshTo "2" [a, b] ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
         me <- myThreadId
         states <- newIORef []
         let recording serverOptions specs = do
@@ -3887,7 +3920,7 @@ main = hspec $ do
                 atomicModifyIORef' states (\earlier -> (state : earlier, ()))
               Client.optsServerSpecsToServers opts serverOptions specs
         client <- mask_ $
-          EC.newClient opts { Client.optsServerSpecsToServers = recording } tenMs (endpoint cfg)
+          EC.newClient opts { Client.optsServerSpecsToServers = recording } (endpoint cfg) tenMs
         start
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
         readIORef states `shouldReturn` [Unmasked, Unmasked]
@@ -3899,9 +3932,9 @@ main = hspec $ do
     it "stops refreshing when the client is quit" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshTo "2" [a] ++ noReplies) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
         (recording, refreshThreads) <- recordingThreads opts
-        client <- EC.newClient recording tenMs (endpoint cfg)
+        client <- EC.newClient recording (endpoint cfg) tenMs
         start
         -- The second refresh has asked for the version. Each refresh
         -- connects to the endpoint afresh, and each new connection first
@@ -3934,9 +3967,9 @@ main = hspec $ do
               atomicModifyIORef' kept (\earlier -> (servers ++ earlier, ()))
               return servers
             holding = Client.def
-              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+              { Client.optsTimeout = 10, Client.optsServerSpecsToServers = holdB }
         withDiscovery holding $ \opts start made -> do
-          client <- EC.newClient opts tenMs (endpoint cfg)
+          client <- EC.newClient opts (endpoint cfg) tenMs
           start
           waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
           Client.quit client
@@ -3966,10 +3999,10 @@ main = hspec $ do
                 void (try (readMVar held) :: IO (Either SomeException ()))
               Client.optsServerSpecsToServers Client.def serverOptions specs
             catching = Client.def
-              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = catchB }
+              { Client.optsTimeout = 10, Client.optsServerSpecsToServers = catchB }
         withDiscovery catching $ \opts start made -> do
           (recording, refreshThreads) <- recordingThreads opts
-          client <- EC.newClient recording tenMs (endpoint cfg)
+          client <- EC.newClient recording (endpoint cfg) tenMs
           start
           waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
           [thread] <- refreshThreads
@@ -3996,10 +4029,10 @@ main = hspec $ do
               when (specs == [mockServerSpec b]) $ uninterruptibleMask_ (readMVar held)
               Client.optsServerSpecsToServers Client.def serverOptions specs
             holding = Client.def
-              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+              { Client.optsTimeout = 10, Client.optsServerSpecsToServers = holdB }
         withDiscovery holding $ \opts start made -> do
           (recording, refreshThreads) <- recordingThreads opts
-          client <- EC.newClient recording tenMs (endpoint cfg)
+          client <- EC.newClient recording (endpoint cfg) tenMs
           start
           waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
           [thread] <- refreshThreads
@@ -4022,8 +4055,8 @@ main = hspec $ do
     it "keeps refreshing when a cluster made from the client by setServers is quit" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached "1.6.12" (concatMap (\n -> refreshTo (C.pack (show n)) [a]) [1 :: Int ..]) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         other <- Cluster.setServers client . Right <$> Cluster.getServers client
         start
         waitFor True ((>= 6) . length <$> mockRequests cfg) `shouldReturn` True
@@ -4041,9 +4074,9 @@ main = hspec $ do
     it "stops refreshing once the client is garbage collected" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached "1.6.12" (concatMap (\n -> refreshTo (C.pack (show n)) [a]) [1 :: Int ..]) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
         (recording, refreshThreads) <- recordingThreads opts
-        client <- EC.newClient recording tenMs (endpoint cfg)
+        client <- EC.newClient recording (endpoint cfg) tenMs
         start
         waitFor True ((>= 9) . length <$> mockRequests cfg) `shouldReturn` True
         keepReachable client
@@ -4063,9 +4096,9 @@ main = hspec $ do
     it "stops refreshing once the client is garbage collected, when every refresh is ignored" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached "1.6.12" (cycle (refreshTo "1" [a])) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
         (recording, refreshThreads) <- recordingThreads opts
-        client <- EC.newClient recording tenMs (endpoint cfg)
+        client <- EC.newClient recording (endpoint cfg) tenMs
         start
         waitFor True ((>= 9) . length <$> mockRequests cfg) `shouldReturn` True
         keepReachable client
@@ -4081,8 +4114,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshTo "2" [b, a] ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         Client.flush client Nothing
         start
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
@@ -4101,8 +4134,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshToAt "2" "10.0.0.2" [a] ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         [original] <- toList <$> Cluster.getServers client
         Client.flush client Nothing
         start
@@ -4123,8 +4156,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a] ++ refreshToAt "2" "10.0.0.2" [a] ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         flushing <- async $ Client.flush client Nothing
         waitForRequests a 2 `shouldReturn` ["version\r\n", "flush_all\r\n"]
         start
@@ -4156,8 +4189,8 @@ main = hspec $ do
           : (refreshTo "1" [a] ++ noReplies)
           : (refreshToAt "2" "10.0.0.2" [a] ++ noReplies)
           : repeat noReplies ) $ \cfg ->
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         Client.flush client Nothing
         start
         waitFor 1 (mockClosed a) `shouldReturn` 1
@@ -4185,9 +4218,9 @@ main = hspec $ do
               | specs == [mockServerSpec b] = ioError (userError "no server for b")
               | otherwise = Client.optsServerSpecsToServers Client.def serverOptions specs
             failing = Client.def
-              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = failForB }
+              { Client.optsTimeout = 10, Client.optsServerSpecsToServers = failForB }
         withDiscovery failing $ \opts start made -> do
-          client <- EC.newClient opts tenMs (endpoint cfg)
+          client <- EC.newClient opts (endpoint cfg) tenMs
           start
           waitFor 1 (mockClosed cfg) `shouldReturn` 1
           -- The refresh failed at b's server, and kept a's.
@@ -4217,9 +4250,9 @@ main = hspec $ do
                 then ioError (userError "no server for b")
                 else Client.optsServerSpecsToServers Client.def serverOptions specs
             failing = Client.def
-              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = failForBOnce }
+              { Client.optsTimeout = 10, Client.optsServerSpecsToServers = failForBOnce }
         withDiscovery failing $ \opts start made -> do
-          client <- EC.newClient opts tenMs (endpoint cfg)
+          client <- EC.newClient opts (endpoint cfg) tenMs
           start
           waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
           -- b's server was made at both refreshes, as the first failed.
@@ -4243,8 +4276,8 @@ main = hspec $ do
         withMockMemcached "1.6.12" (refreshTo "1" [hi, lo] ++ refreshTo "2" [hi, lo, c] ++ noReplies) $ \cfg ->
           -- With this time limit no refresh runs out of time on a slow
           -- machine, which would shift the replies.
-          withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-            client <- EC.newClient opts tenMs (endpoint cfg)
+          withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+            client <- EC.newClient opts (endpoint cfg) tenMs
             let ports = map Server.serverPort . toList <$> Cluster.getServers client
                 portsOf = map (show . mockPort)
             ports `shouldReturn` portsOf [hi, lo]
@@ -4264,8 +4297,8 @@ main = hspec $ do
           ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start made -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start made -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         start
         -- The refresh after the third has sent its request, so the third has
         -- been handled. Each refresh connects to the endpoint afresh, and
@@ -4292,8 +4325,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a, b] ++ refreshTo "2" [a] ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start made -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start made -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         Client.flush client Nothing
         initial <- Cluster.getServers client
         start
@@ -4321,8 +4354,8 @@ main = hspec $ do
       withMockMemcached "1.6.12" (refreshTo "1" [a, b] ++ refreshTo "2" [a] ++ noReplies) $ \cfg ->
       -- With this time limit no refresh runs out of time on a slow machine,
       -- which would shift the replies.
-      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
-        client <- EC.newClient opts tenMs (endpoint cfg)
+      withDiscovery Client.def { Client.optsTimeout = 10 } $ \opts start _ -> do
+        client <- EC.newClient opts (endpoint cfg) tenMs
         initial <- Cluster.getServers client
         flushing <- async $ Client.flush client Nothing
         waitForRequests b 2 `shouldReturn` ["version\r\n", "flush_all\r\n"]
@@ -4427,9 +4460,9 @@ main = hspec $ do
       ]
     injection :: B.ByteString
     injection = "set injected 0 0 3\r\nbad"
-    fastFailover = Client.def { Client.optsFailRetryDelay = 10, Client.optsDeadRetryDelay = 60000 }
+    fastFailover = Client.def { Client.optsRetryDelay = 0.01, Client.optsDeadTimeout = 60 }
     -- One attempt per operation, and a server it marks dead is used again at once.
-    oneAttempt = Client.def { Client.optsServerRetries = 0, Client.optsDeadRetryDelay = 0 }
+    oneAttempt = Client.def { Client.optsServerRetries = 0, Client.optsDeadTimeout = 0 }
     -- 300 keys, more than a batch holds: a batch of 256, then one of 44.
     batchKeys = [C.pack ("key" <> show i) | i <- [0 .. 299 :: Int]]
     -- Where each batch ended among the requests the mock received: the
@@ -4477,7 +4510,7 @@ main = hspec $ do
       | N.isUnixDomainSocketAvailable = withSocketPath test
       | otherwise = pendingWith "Unix sockets are unavailable"
     -- Long enough to read a stats reply of hundreds of thousands of lines.
-    slowStats opts = opts { Client.optsServerTimeout = 10000 }
+    slowStats opts = opts { Client.optsTimeout = 10 }
     -- What @stats conns@ reports for one client connection at its longest,
     -- 240 bytes: a five-digit descriptor, a server listening on a Unix socket
     -- at a 107-byte path (the longest memcached takes), the longest state name
@@ -4488,9 +4521,9 @@ main = hspec $ do
     localhostSpec server = ServerSpec "localhost" (show (mockPort server))
     -- Each attempt has 10 s, so that even on a slow machine one is unlikely
     -- to run out of time after using up a mock's reply.
-    patient = Client.def { Client.optsServerTimeout = 10000 }
-    hour = 3600 * 1000000
-    tenMs = 10 * 1000
+    patient = Client.def { Client.optsTimeout = 10 }
+    hour = 3600
+    tenMs = 0.01
     -- The endpoint check only looks for ".cfg" somewhere in the URI, so put it
     -- in the path and keep the host a plain loopback address.
     endpoint cfg = either error id $

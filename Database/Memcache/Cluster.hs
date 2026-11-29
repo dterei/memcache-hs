@@ -126,7 +126,7 @@ update them on different servers.
 'optsServerRetries' changed too. It now counts the retries after an
 operation's first attempt, where 0.4 counted the attempts, so a value of 1
 or more that you set yourself makes one more attempt than in 0.4, after one
-more 'optsFailRetryDelay'. Set it one lower to keep the old number of
+more 'optsRetryDelay'. Set it one lower to keep the old number of
 attempts. The default went from 2 to 1, which still means two attempts.
 -}
 module Database.Memcache.Cluster (
@@ -151,6 +151,7 @@ import           Database.Memcache.Timeout (timeoutRestartable)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (slotTaken))
+import           Database.Memcache.Util   (toMicroseconds)
 
 import           Control.Concurrent       (threadDelay)
 import           Control.Concurrent.MVar  (MVar, readMVar)
@@ -159,7 +160,6 @@ import           Data.ByteString          (ByteString)
 import qualified Data.ByteString          as B
 import qualified Data.ByteString.Char8    as C
 import           Data.Default
-import           Data.Fixed               (Milli)
 import           Data.Hashable            (hash)
 import           Data.IORef
 import           Data.List                (find, sortOn)
@@ -188,7 +188,7 @@ data Options = Options {
         -- out of time waiting for a free connection to the server uses up a
         -- retry like any failed attempt, but the last attempt decides: if it
         -- was such an attempt, the server isn't marked down, whatever the
-        -- earlier attempts did (see 'optsServerTimeout').
+        -- earlier attempts did (see 'optsTimeout').
         --
         -- A @SERVER_ERROR@ reply whose text names no status, such as
         -- memcached's proxy sends when a backend fails, is a failed attempt,
@@ -237,14 +237,14 @@ data Options = Options {
         -- | After an operation has failed, how long to wait before retrying it
         -- while still within the 'optsServerRetries' count?
         --
-        -- Default is 200ms.
-        optsFailRetryDelay       :: Milli,
+        -- Default is 0.2 seconds.
+        optsRetryDelay           :: NominalDiffTime,
         -- | How long to wait after a server has been marked down, before
         -- trying to use it again. @flush@ doesn't wait: it is sent to every
         -- server, marked down or not (see 'serverOpExpecting').
         --
-        -- Default is 1500ms.
-        optsDeadRetryDelay       :: Milli,
+        -- Default is 1.5 seconds.
+        optsDeadTimeout          :: NominalDiffTime,
         -- | How long each attempt at an operation may take before it is
         -- considered failed. @stats@ and @flush@ make their attempts for each
         -- server in turn. The time counts from the start of the attempt: it
@@ -280,8 +280,8 @@ data Options = Options {
         -- more than the default: at 1 Gbit/s, 750 ms carries less than
         -- 90 MiB.
         --
-        -- Default is 750ms.
-        optsServerTimeout        :: Milli,
+        -- Default is 0.75 seconds.
+        optsTimeout              :: NominalDiffTime,
         -- | Figure out which server to talk to for a given key.
         --
         -- Default is 'ketamaServerForKey'. A custom router can use 'isAlive'
@@ -299,21 +299,21 @@ data Options = Options {
 -- | The default cluster options:
 --
 -- * 'optsServerRetries': 1 (one retry, so an operation is tried at most twice)
--- * 'optsFailRetryDelay': 200ms
--- * 'optsDeadRetryDelay': 1500ms
--- * 'optsServerTimeout': 750ms
+-- * 'optsRetryDelay': 0.2 seconds
+-- * 'optsDeadTimeout': 1.5 seconds
+-- * 'optsTimeout': 0.75 seconds
 -- * 'optsGetServerForKey': 'ketamaServerForKey'
 -- * 'optsServerSpecsToServers': 'newServerDefault' for each server
 -- * 'optsServerOptions': 'defaultServerOptions'
 --
 -- Change individual fields with a record update, for example
--- @defaultOptions { optsServerTimeout = 250 }@.
+-- @defaultOptions { optsTimeout = 0.25 }@.
 defaultOptions :: Options
 defaultOptions = Options {
             optsServerRetries  = 1,
-            optsFailRetryDelay = 200,
-            optsDeadRetryDelay = 1500,
-            optsServerTimeout  = 750,
+            optsRetryDelay     = 0.2,
+            optsDeadTimeout    = 1.5,
+            optsTimeout        = 0.75,
             optsGetServerForKey = ketamaServerForKey,
             optsServerSpecsToServers = mapM . newServerDefault,
             optsServerOptions = defaultServerOptions
@@ -355,18 +355,12 @@ newCluster hosts Options{..} = do
             cServers   = Right fixed,
             cRingCache = cache,
             cRetries   = optsServerRetries ,
-            cFailDelay = toMicroseconds optsFailRetryDelay,
-            cDeadDelay = fromRational $ toRational optsDeadRetryDelay / 1000,
-            cTimeout   = toMicroseconds optsServerTimeout,
+            cFailDelay = toMicroseconds optsRetryDelay,
+            cDeadDelay = optsDeadTimeout,
+            cTimeout   = toMicroseconds optsTimeout,
             cGetServerForKey = optsGetServerForKey,
             cStopRefresh = pure ()
         }
-
--- | Convert a duration in milliseconds to the microseconds that 'threadDelay'
--- and 'timeout' take. 'Milli' has three decimal places, so the product is a
--- whole number and 'truncate' loses nothing.
-toMicroseconds :: Milli -> Int
-toMicroseconds ms = truncate (toRational ms * 1000)
 
 -- | Check if server is alive.
 serverAlive :: NominalDiffTime -> Server -> IO Bool
@@ -384,7 +378,7 @@ serverAlive deadDelay s = do
                     return True
 
 -- | Whether a server can be used: it isn't marked failed, or it was marked
--- failed at least 'optsDeadRetryDelay' ago, in which case this clears the
+-- failed at least 'optsDeadTimeout' ago, in which case this clears the
 -- mark. A custom 'optsGetServerForKey' can use it to skip servers marked
 -- failed, as 'ketamaServerForKey' does.
 isAlive :: Cluster -> Server -> IO Bool
@@ -631,7 +625,7 @@ keyedOpWith c resend check k makeReq = do
 -- requests that can be repeated.
 --
 -- A batch holds up to 256 requests, and closes early once its requests reach
--- 1 MiB. Each reply has its own 'optsServerTimeout', as the single requests
+-- 1 MiB. Each reply has its own 'optsTimeout', as the single requests
 -- the batch stands for would: the first reply's counts from the start of the
 -- attempt, so it also covers waiting for a connection, opening one and
 -- sending the batch, and each later reply's counts from when the reply before
@@ -786,7 +780,7 @@ allOpExpecting c operation codes req =
 -- repeated. If every attempt fails, the server is marked failed, as by any
 -- operation, and a server already marked failed is marked again from then. A
 -- server marked failed that answers stays marked: the other operations skip
--- it until 'optsDeadRetryDelay' has passed since it was marked. @flush@ uses
+-- it until 'optsDeadTimeout' has passed since it was marked. @flush@ uses
 -- this to send @flush_all@ to every server.
 serverOpExpecting :: Cluster -> String -> [ByteString] -> Server -> ByteString -> IO Response
 {-# INLINE serverOpExpecting #-}
@@ -798,7 +792,7 @@ serverOpExpecting c operation codes s = serverOp c s Resend (expectReply operati
 -- request and response. The operation must make its requests with
 -- 'withSocket' on the 'Server' it is given, not on another value for the same
 -- server, or its timeouts never mark the server down (see
--- 'optsServerTimeout'). Once one of its 'withSocket' calls has got a
+-- 'optsTimeout'). Once one of its 'withSocket' calls has got a
 -- connection, a timeout is a server failure, even while a later call waits
 -- for one. So is any exception the operation throws other than an
 -- 'OpError', a 'BadCommand' or 'UnknownOp' protocol error, or an
@@ -823,7 +817,7 @@ forAliveServers c f = do
             res <- V.mapM f servers'
             return $ V.toList $ V.zip servers' res
 
--- | How an attempt's time is limited (see 'optsServerTimeout').
+-- | How an attempt's time is limited (see 'optsTimeout').
 data Timing
   -- | The attempt has one timeout.
   = PerAttempt

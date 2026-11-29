@@ -46,15 +46,12 @@ import           Data.Hashable
 import           Data.IORef
 import qualified Data.Pool as P
 import           Data.Pool (Pool)
+import           Data.Time.Clock          (NominalDiffTime)
 import           Database.Memcache.Types  (ServerSpec (..))
 import           UnliftIO.Exception
 
 import           Network.Socket           (HostName, ServiceName, getAddrInfo)
 import qualified Network.Socket           as S
-#if MIN_VERSION_resource_pool(0,4,0)
-#else
-import           Data.Time.Clock          (NominalDiffTime)
-#endif
 
 -- | The host the server was configured with, as given in its 'ServerSpec'.
 serverHost :: Server -> HostName
@@ -89,13 +86,8 @@ data ServerOptions
   -- | Number of pool stripes. With resource-pool 0.4 and 0.5.0.0, stripes
   -- beyond the number of capabilities are never used.
   , soNumStripes :: Int
-#if MIN_VERSION_resource_pool(0,4,0)
-  -- | Connection keep-alive duration.
-  , soKeepAlive :: Double
-#else
   -- | Connection keep-alive duration.
   , soKeepAlive :: NominalDiffTime
-#endif
   }
 
 -- | The default server options:
@@ -209,7 +201,8 @@ getNewPool :: ServerOptions -> IO (Pool Slot)
 getNewPool serverOptions =
   P.newPool
     $ P.setNumStripes (Just $ soNumStripes serverOptions)
-    $ P.defaultPoolConfig (newIORef Nothing) releaseSlot (soKeepAlive serverOptions) (soNumResources serverOptions)
+    $ P.defaultPoolConfig (newIORef Nothing) releaseSlot
+        (realToFrac (soKeepAlive serverOptions)) (soNumResources serverOptions)
 #else
 getNewPool :: ServerOptions -> IO (Pool Slot)
 getNewPool serverOptions =

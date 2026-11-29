@@ -39,7 +39,7 @@ data ServerSpec = ServerSpec
     -- addresses, each is tried in turn until one accepts the connection. If
     -- each refuses it or fails in some other way, connecting fails with the
     -- first address's error. The addresses share the time an attempt at an
-    -- operation has (@optsServerTimeout@): an address that doesn't answer in
+    -- operation has (@optsTimeout@): an address that doesn't answer in
     -- that time uses it up, and that attempt then tries none of the later
     -- ones.
     --
