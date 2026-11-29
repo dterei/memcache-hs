@@ -1,3 +1,46 @@
+# 0.5.1.0 - November 29th, 2026
+
+Fixes found after 0.5.0.0 (#46), with one new function. Some change
+behaviour that callers can notice, listed first.
+
+## Behaviour changes
+
+- `flush` sends `flush_all` to every server, including servers marked dead,
+  carries on past a server that fails, and throws the first failure at the
+  end. A server that is down now slows every flush (#105).
+- A server at its connection limit is now retried and failed over, and
+  throws `ProtocolError (ServerError "Too many open connections")` instead of
+  `UnknownOp "ERROR"` or, with credentials, `InvalidAuthentication`. Other
+  `ERROR` replies keep their text in `UnknownOp` (#111).
+- `getMany`, `setMany` and `deleteMany` give each reply in a batch its own
+  `optsServerTimeout`, instead of one for the whole batch (#112).
+- `parseServerSpec` and `parseConfigurationEndpoint` reject a `memcached:`
+  URI without `//`, which used to mean the default server (#115).
+- An ElastiCache refresh applies a configuration only if its version is
+  higher than that of the one applied last, and a version that can't be read
+  fails discovery (#109).
+- `quit` stops an ElastiCache client's refresh thread, which also stops once
+  the client has been garbage collected (#108).
+
+## New
+
+- `serverOpExpecting` in `Database.Memcache.Cluster` runs a request against
+  one server, marked dead or not (#105).
+
+## Fixes
+
+- Values over 128 MiB, up to the 1 GiB that stores allow, can be read;
+  reading one used to mark the server dead (#110).
+- Servers whose `sid` hashes collide are no longer treated as one server, so
+  batch operations send each its own keys (#107).
+- Credentials may contain tabs, as memcached allows (#116).
+- The bounds exclude resource-pool 0.3, which no CI job built (#113).
+
+## Documentation
+
+- What memcached does with expirations of 2^31 or more (#106).
+- The `StringException` and `ErrorCall` a client can throw (#114).
+
 # 0.5.0.0 - November 18th, 2026
 
 This release changes how a cluster routes keys to its servers, so upgrading
