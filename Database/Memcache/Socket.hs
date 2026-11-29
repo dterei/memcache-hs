@@ -36,6 +36,7 @@ module Database.Memcache.Socket (
 
 import           Database.Memcache.Errors
 import           Database.Memcache.Types
+import           Database.Memcache.Util    (readDecimal)
 
 import           Control.Monad             (unless)
 import           Data.ByteString           (ByteString)
@@ -247,24 +248,6 @@ tokenNumber :: (Integral a, Bounded a) => ByteString -> [ByteString] -> a
 tokenNumber prefix xs = fromMaybe 0 $ do
   token <- find (B.isPrefixOf prefix) xs
   readDecimal (B.drop (B.length prefix) token)
-
--- | Read a number from a reply. Memcached writes value lengths, CAS values,
--- flags and counter values as plain decimal digits, so accept exactly that: at
--- least one digit and nothing else, not even a sign or a space. A number too
--- large for the type is rejected rather than wrapped around.
-readDecimal :: (Integral a, Bounded a) => ByteString -> Maybe a
-readDecimal input
-  | B.null input = Nothing
-  | otherwise = go 0 input
-  where
-    go !n rest = case B.uncons rest of
-      Nothing -> Just n
-      Just (byte, rest')
-        | byte < 0x30 || byte > 0x39 -> Nothing
-        | n > limit || (n == limit && digit > lastDigit) -> Nothing
-        | otherwise -> go (n * 10 + digit) rest'
-        where digit = fromIntegral (byte - 0x30)
-    (limit, lastDigit) = maxBound `quotRem` 10
 
 -- | Longest response line accepted before assuming the stream is desynchronised.
 maxLineLength :: Int

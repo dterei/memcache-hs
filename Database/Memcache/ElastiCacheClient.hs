@@ -24,6 +24,7 @@ import Control.Monad (guard, void, when)
 import Data.Bifunctor (first)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as C
+import Data.Char (isAscii, isSpace)
 import Data.IORef (IORef, atomicWriteIORef, newIORef, readIORef)
 import Data.List (sort)
 import qualified Data.List.NonEmpty as NE
@@ -34,6 +35,7 @@ import qualified Data.Text.Encoding as T
 import qualified Data.Vector as V
 import Data.Version (Version, makeVersion)
 import qualified Data.Version as Version
+import Data.Word (Word64)
 import Database.Memcache.Client (Client, optsServerSpecsToServers, optsServerOptions, optsServerTimeout)
 import qualified Database.Memcache.Client as Client
 import Database.Memcache.Cluster (Options, getServers, setServers)
@@ -43,7 +45,7 @@ import Database.Memcache.Socket (Connection, crlf, recvRawUntil, sendRaw, versio
 import Database.Memcache.Types.Authentication (Authentication (NoAuth))
 import Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import Database.Memcache.Types.ServerSpec (ServerSpec (..), parseServerSpec)
-import Database.Memcache.Util (note, withDetail)
+import Database.Memcache.Util (note, readDecimal, withDetail)
 import Network.Socket (HostName, ServiceName)
 import System.Mem.Weak (Weak, deRefWeak)
 import System.Timeout (timeout)
@@ -115,28 +117,46 @@ newtype ConfigurationEndpoint
 -- sends an error reply, such as the @ERROR@ that plain memcached sends as it
 -- has no @config@ command, this throws a @StringException@ from
 -- "UnliftIO.Exception", as it does for a reply that can't be parsed, a
--- version of more than 64 bytes, and a configuration that lists no nodes,
--- more than 1,000, an empty node, the same host and port twice, or a node
--- that isn't a plain host and port: one whose host or port is empty, or whose
--- host has a character, such as @\/@, @?@ or @\@@, that would change the host
--- or port, add credentials or make the node a Unix socket on this machine. A
--- host given as an IPv6 address in brackets is rejected too. If a reply goes
--- on for more than 1 MiB without the line end or the @END@ line that
--- discovery is waiting for, this throws
+-- version of more than 64 bytes, and a configuration whose version can't be
+-- read, or that lists no nodes, more than 1,000, an empty node, the same host
+-- and port twice, or a node that isn't a plain host and port: one whose host
+-- or port is empty, or whose host has a character, such as @\/@, @?@ or @\@@,
+-- that would change the host or port, add credentials or make the node a Unix
+-- socket on this machine. A host given as an IPv6 address in brackets is
+-- rejected too. If a reply goes on for more than 1 MiB without the line end
+-- or the @END@ line that discovery is waiting for, this throws
 -- v'Database.Memcache.Errors.ProtocolError'
 -- 'Database.Memcache.Errors.BadLength'.
 --
+-- A configuration begins with its version, a number that, as AWS documents
+-- it, goes up by one each time a node is added to the cluster or removed from
+-- it. Discovery reads the version as a number in decimal digits, ignoring
+-- ASCII whitespace around it, and can't read one with anything else in it,
+-- such as a sign or a decimal point, or one too large for 64 bits. The first
+-- discovery takes its configuration whatever the version. After that, a
+-- refresh applies a configuration only if its version is higher than that of
+-- the configuration applied last, the first discovery's included, and
+-- otherwise leaves the servers as they are, whatever nodes and IP addresses
+-- it lists. So a reply from an endpoint that hasn't caught up with a change
+-- yet doesn't roll the servers back. But a version that goes backwards is
+-- ignored until the client is made again, or until it passes the version
+-- applied last. AWS's own cluster client does the same, except that its
+-- refreshes don't count the configuration it was made with, so the first of
+-- them to read a configuration applies it even at a lower or the same
+-- version.
+--
 -- Servers are made by calling 'optsServerSpecsToServers' with one node at a
--- time. A refresh keeps the 'Server', and so the failure state, of every node
--- still listed with the same host and port, and its connections too unless the
--- node is listed with another IP address. It makes servers only for new nodes,
--- and closes the connections of nodes no longer listed: idle ones at once, and
--- one in use as soon as its request finishes. It closes the connections of a
--- node listed with another IP address the same way, as ElastiCache lists a
--- node it has replaced, so that its requests connect again, looking its name
--- up afresh. If the name still resolves to the replaced node's address then,
--- they connect to it, and later refreshes don't close those connections, as
--- the listed address no longer changes.
+-- time. A refresh that applies a configuration keeps the 'Server', and so the
+-- failure state, of every node still listed with the same host and port, and
+-- its connections too unless the node is listed with another IP address. It
+-- makes servers only for new nodes, and closes the connections of nodes no
+-- longer listed: idle ones at once, and one in use as soon as its request
+-- finishes. It closes the connections of a node listed with another IP
+-- address the same way, as ElastiCache lists a node it has replaced, so that
+-- its requests connect again, looking its name up afresh. If the name still
+-- resolves to the replaced node's address then, they connect to it, and later
+-- refreshes don't close those connections, as the listed address no longer
+-- changes.
 --
 -- Each refresh connects to the endpoint afresh, looking its name up again, and
 -- closes that connection when it is done, whether it worked or not: the name
@@ -144,9 +164,10 @@ newtype ConfigurationEndpoint
 -- could lead to a node that ElastiCache has since replaced, and get no reply.
 -- Each refresh has the same time and length limits as the first discovery. A
 -- refresh that fails, for example because it runs out of time or the reply is
--- an error, is too long, can't be parsed, lists no nodes, more than 1,000, an
--- empty node or one twice, or lists a node that isn't a plain host and port,
--- leaves the servers as they are, and discovery tries again after the next
+-- an error, is too long, can't be parsed, has a version that can't be read,
+-- lists no nodes, more than 1,000, an empty node or one twice, or lists a node
+-- that isn't a plain host and port, leaves the servers as they are, and with
+-- them the version applied last, and discovery tries again after the next
 -- interval.
 --
 -- The thread stops for good when the client is closed with
@@ -154,8 +175,9 @@ newtype ConfigurationEndpoint
 -- connections are closed, and a refresh in progress is abandoned, closing its
 -- connection to the endpoint. The thread also stops once the client has been
 -- garbage collected, as it doesn't keep the client reachable: at the end of
--- the interval it is waiting out, or, for a refresh in progress, without
--- replacing the servers.
+-- the interval it is waiting out, or, if a refresh is in progress, without
+-- replacing the servers: when that refresh would replace them, or else at the
+-- end of the next interval.
 --
 -- Discovery connects to the configuration endpoint like any other server, so
 -- it fails for a cluster running a memcached older than 1.6.10, having sent
@@ -174,7 +196,8 @@ newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClie
     -- it doesn't stop the refresh thread.
     releaseCfgClient = Client.quit
     resolveCluster' cfgClient = do
-      serverSpecs <- resolveClusterWithin options cfgClient
+      -- The first discovery applies its configuration whatever the version.
+      (version, serverSpecs) <- resolveClusterWithin options cfgClient
       (nodes, _, _) <- reuseServers options [] serverSpecs
 
       -- Prepare MVar
@@ -189,7 +212,7 @@ newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClie
       -- acquire, would otherwise refresh masked for good, and each refresh's
       -- time limit could interrupt it only where it waits.
       thread <- forkIOWithUnmask $ \unmask ->
-        unmask $ repeatAutoDiscover options interval cfgEndpoint servers stopped nodes
+        unmask $ repeatAutoDiscover options interval cfgEndpoint servers stopped version nodes
       -- What 'Client.quit' runs before it closes the servers' connections.
       -- Once the flag is set, no refresh replaces the servers. Killing the
       -- thread abandons a refresh in progress, but the kill alone can't stop
@@ -206,27 +229,41 @@ newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClie
       -- needs its servers replacing: cServers = Left <MVar <Vector Server>>
       pure (setServers cfgClient $ Left serversMVar) { cStopRefresh = stop }
 
--- | Refresh the servers in the 'MVar' every interval, until the flag is set
--- or the 'MVar' has been garbage collected.
+-- | Refresh the servers in the 'MVar' every interval, starting from the
+-- configuration version and the nodes of the first discovery, until the flag
+-- is set or the 'MVar' has been garbage collected. AWS's own cluster client
+-- starts its refreshes from version -1 instead, whatever the version of the
+-- configuration it was made with, so the first of them to read a
+-- configuration applies it even at a lower or the same version. Starting from
+-- the first discovery's version keeps that refresh from rolling the servers
+-- back as well.
 repeatAutoDiscover
-  :: Options -> Int -> ConfigurationEndpoint -> Weak (MVar (V.Vector Server)) -> IORef Bool -> Nodes -> IO ()
-repeatAutoDiscover opts interval cfgEndpoint servers stopped initialNodes = do
+  :: Options -> Int -> ConfigurationEndpoint -> Weak (MVar (V.Vector Server)) -> IORef Bool
+  -> ConfigVersion -> Nodes -> IO ()
+repeatAutoDiscover opts interval cfgEndpoint servers stopped initialVersion initialNodes = do
   cfgClient <- Client.newClient [unConfigurationEndpoint cfgEndpoint] opts
   -- Wait out the interval, then refresh, unless the client has been quit or
   -- garbage collected meanwhile. The 'MVar' is dropped at once, so that the
   -- thread doesn't keep it reachable while it waits.
-  let next nodes = do
+  let next version nodes = do
         threadDelay interval
         quitting <- readIORef stopped
         reachable <- isJust <$> deRefWeak servers
-        when (reachable && not quitting) $ refresh nodes
-      refresh nodes = do
+        when (reachable && not quitting) $ refresh version nodes
+      refresh version nodes = do
         -- A refresh that fails or does not finish in time keeps the current
         -- servers. 'tryAny' lets asynchronous exceptions, such as
         -- 'killThread', through.
         result <- tryAny $ do
-          serverSpecs <- resolveClusterWithin opts cfgClient
-          reuseServers opts nodes serverSpecs
+          (version', serverSpecs) <- resolveClusterWithin opts cfgClient
+          -- Apply only a configuration newer than the one applied last, so
+          -- that one from an endpoint that hasn't caught up with a change yet
+          -- can't roll the servers back. Make no servers for any other.
+          if version' > version
+            then do
+              (nodes', gone, moved) <- reuseServers opts nodes serverSpecs
+              pure $ Just (version', nodes', gone, moved)
+            else pure Nothing
         -- Close the connection to the endpoint, whether the refresh worked or
         -- not, so that the next refresh connects again, looking the
         -- endpoint's name up afresh. The name leads to one of the nodes, and
@@ -234,8 +271,10 @@ repeatAutoDiscover opts interval cfgEndpoint servers stopped initialNodes = do
         -- may get no reply, so the next refresh would run out of time on it.
         Client.quit cfgClient
         case result of
-          Left _ -> next nodes
-          Right (nodes', gone, moved) -> do
+          -- The refresh failed, or its configuration is no newer.
+          Left _ -> next version nodes
+          Right Nothing -> next version nodes
+          Right (Just (version', nodes', gone, moved)) -> do
             -- Swap in the new servers, then close the connections of nodes
             -- that have gone, or whose IP address has changed. A request
             -- still using one of them finishes normally, and its connection
@@ -251,7 +290,7 @@ repeatAutoDiscover opts interval cfgEndpoint servers stopped initialNodes = do
               replaced <- maybe (pure False) (swapTo nodes') target
               when replaced $ mapM_ closeAll (gone ++ moved)
               pure replaced
-            when swapped $ next nodes'
+            when swapped $ next version' nodes'
       -- 'Client.quit' sets the flag before it reads the servers to close
       -- their connections, so checking the flag while holding the 'MVar'
       -- means that no refresh swaps in servers that quit doesn't close.
@@ -260,7 +299,7 @@ repeatAutoDiscover opts interval cfgEndpoint servers stopped initialNodes = do
         pure $ if quitting then (current, False) else (nodeServers nodes', True)
   -- Close the connection to the endpoint too when the thread is killed, as
   -- 'Client.quit' does to a refresh in progress.
-  next initialNodes `finally` Client.quit cfgClient
+  next initialVersion initialNodes `finally` Client.quit cfgClient
 
 -- | The nodes found by discovery, by host and port, with the IP address listed
 -- for each and the servers made for each.
@@ -286,7 +325,9 @@ reuseServers opts old ((spec, ip) : specs) = do
   (nodes, gone, moved') <- reuseServers opts rest specs
   pure ((node, (ip, servers)) : nodes, gone, if moved then servers ++ moved' else moved')
 
-resolveCluster :: Client -> IO [(ServerSpec, Text)]
+-- | Ask the endpoint for the cluster's configuration, and return its version
+-- and nodes.
+resolveCluster :: Client -> IO (ConfigVersion, [(ServerSpec, Text)])
 resolveCluster cfgClient = do
   servers <- getServers cfgClient
 
@@ -307,14 +348,15 @@ resolveCluster cfgClient = do
         then resolveViaConfigCmd socket
         else resolveViaAutoDiscoveryKey socket
 
-    rawNodeInfo <- unTry $ handleConfigGetClusterResponse rawResponse
+    (cfgVersion, rawNodeInfo) <- unTry $ handleConfigGetClusterResponse rawResponse
 
-    unTry $ handleRawNodeInfo rawNodeInfo
+    nodes <- unTry $ handleRawNodeInfo rawNodeInfo
+    pure (cfgVersion, nodes)
 
 -- Run 'resolveCluster', throwing 'ClientError' 'Timeout' unless it finishes,
 -- connecting and both requests included, within the options'
 -- 'optsServerTimeout'.
-resolveClusterWithin :: Options -> Client -> IO [(ServerSpec, Text)]
+resolveClusterWithin :: Options -> Client -> IO (ConfigVersion, [(ServerSpec, Text)])
 resolveClusterWithin opts cfgClient = do
   found <- timeout serverTimeout $ resolveCluster cfgClient
   maybe (throwIO $ ClientError Timeout) pure found
@@ -322,16 +364,43 @@ resolveClusterWithin opts cfgClient = do
     -- 'optsServerTimeout' is in milliseconds; 'timeout' takes microseconds.
     serverTimeout = truncate (optsServerTimeout opts * 1000)
 
--- Handle the raw response from /memcached/.
+-- Handle the raw response from /memcached/, returning the configuration's
+-- version and its line of nodes. Both requests get the configuration in the
+-- same form: after the line that starts the reply, a line with the version and
+-- one listing the nodes.
 --
 -- See: https://docs.aws.amazon.com/AmazonElastiCache/latest/mem-ug/AutoDiscovery.AddingToYourClientLibrary.html#AutoDiscovery.AddingToYourClientLibrary.OutputFormat
-handleConfigGetClusterResponse :: ByteString -> Either String Text
+handleConfigGetClusterResponse :: ByteString -> Either String (ConfigVersion, Text)
 handleConfigGetClusterResponse bs = do
   text <- first show $ T.decodeUtf8' bs
 
   case T.lines text of
-    [_, _, nodeInfo, _, _] -> pure $ T.strip nodeInfo
+    [_, version, nodeInfo, _, _] -> do
+      cfgVersion <- parseConfigVersion version
+      pure (cfgVersion, T.strip nodeInfo)
     xs -> Left $ "Unrecognized number of lines: " <> show (length xs)
+
+-- | A configuration's version, which ElastiCache raises each time a node is
+-- added to the cluster or removed from it.
+type ConfigVersion = Word64
+
+-- | Read a configuration's version. Drop the ASCII whitespace around it
+-- first: AWS documents the line as ending in LF alone, and one that ends in
+-- CR LF reads the same. What is left must be a number in decimal digits alone
+-- that fits in 64 bits. AWS's own cluster client for Java reads the version
+-- with Java's @trim@ and @Long.parseLong@, so it also drops the control
+-- characters around it, and takes a sign and digits outside ASCII, such as
+-- Arabic-Indic ones, but stops at 2^63 - 1, the largest Java @long@. A
+-- version comes from a counter, so this takes only ASCII digits, but any
+-- number that fits in 64 bits.
+parseConfigVersion :: Text -> Either String ConfigVersion
+parseConfigVersion line =
+  note ("Unrecognized configuration version" `withDetail` T.unpack line) $
+    readDecimal (T.encodeUtf8 (T.dropAround isAsciiSpace line))
+  where
+    -- Not 'T.strip', which would also drop whitespace outside ASCII, such as
+    -- a no-break space.
+    isAsciiSpace c = isAscii c && isSpace c
 
 -- Handle node information
 --
