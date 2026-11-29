@@ -35,6 +35,7 @@ module Database.Memcache.Server (
 
 import           Database.Memcache.Auth
 import           Database.Memcache.Errors
+import           Database.Memcache.Lookup (Lookup, addressesOf, newLookup)
 import           Database.Memcache.Socket
 import           Database.Memcache.Types.Server
 
@@ -123,6 +124,7 @@ newServerDefault serverOptions ServerSpec{..} = do
     fat <- newIORef 0
     gen <- newIORef 0
     pSock <- getNewPool serverOptions
+    hl <- newLookup
     return Server
         { sid      = serverHash
         , pool     = pSock
@@ -132,6 +134,7 @@ newServerDefault serverOptions ServerSpec{..} = do
         , failed   = fat
         , generation = gen
         , slotTaken = Nothing
+        , hostLookup = hl
         }
   where
     serverHash = hash (ssHost, ssPort)
@@ -172,7 +175,7 @@ withSocket svr act = mask $ \restore -> do
         _ -> do
           releaseSlot slot
           writeIORef slot Nothing
-          res <- connectTagged (generation svr) (ServerSpec (addr svr) (port svr) (auth svr))
+          res <- connectTagged (generation svr) (hostLookup svr) (ServerSpec (addr svr) (port svr) (auth svr))
           writeIORef slot (Just res)
           connectionIn slot
 
@@ -221,26 +224,15 @@ releaseSlot :: Slot -> IO ()
 releaseSlot slot = readIORef slot >>= mapM_ (releaseSocket . snd)
 
 -- | Open a connection, paired with the generation current when it was opened.
-connectTagged :: IORef Int -> ServerSpec -> IO (Int, Connection)
-connectTagged gen ss = do
+connectTagged :: IORef Int -> Lookup -> ServerSpec -> IO (Int, Connection)
+connectTagged gen hl ss = do
     born <- atomicModifyIORef' gen (\g -> (g, g))
-    conn <- connectSocket ss
+    conn <- connectSocket hl ss
     return (born, conn)
 
-connectSocket :: ServerSpec -> IO Connection
-connectSocket ServerSpec{..} = do
-    let hints = S.defaultHints {
-      S.addrSocketType = S.Stream
-    }
-    -- A path is a Unix socket: there is nothing to look up, so it is the
-    -- only address to try.
-    addr:addrs <- case ssHost of
-        '/' : _ -> return [S.defaultHints {
-            S.addrFamily = S.AF_UNIX,
-            S.addrSocketType = S.Stream,
-            S.addrAddress = S.SockAddrUnix ssHost
-          }]
-        _ -> getAddrInfo (Just hints) (Just ssHost) (Just ssPort)
+connectSocket :: Lookup -> ServerSpec -> IO Connection
+connectSocket hl ServerSpec{..} = do
+    addr:addrs <- addressesOf hl getAddrInfo ssHost ssPort
     bracketOnError
         (connectFirst addr addrs)
         S.close

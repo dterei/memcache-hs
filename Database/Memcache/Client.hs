@@ -284,8 +284,7 @@ newClient scs = newCluster $ if null scs then [defaultServerSpec] else scs
 -- 'quit' first stops the thread that refreshes the client's servers, for good,
 -- so that no refresh replaces them once their connections are closed. A
 -- refresh in progress is abandoned, and its connection to the configuration
--- endpoint closed. 'quit' doesn't wait for the thread to end, as the thread
--- can't be interrupted while it looks up the endpoint's name. If the client is
+-- endpoint closed. 'quit' doesn't wait for the thread to end. If the client is
 -- used after 'quit', it keeps the servers it had.
 quit :: Client -> IO ()
 quit c = do
