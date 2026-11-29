@@ -20,12 +20,8 @@ import qualified Data.ByteString.Char8    as B8
 -- server specification holding them, does not reveal it. The username is
 -- shown.
 data Authentication
-    = Auth
-        { -- | Username to send to the server.
-          username :: !Username
-          -- | Password to send to the server.
-        , password :: !Password
-        }
+    -- | Authenticate the connection with this username and password.
+    = Auth !Username !Password
     -- | Do not authenticate the connection.
     | NoAuth
     deriving (Eq)
@@ -33,8 +29,7 @@ data Authentication
 -- | The derived format, with the password replaced by @\<redacted\>@.
 instance Show Authentication where
     showsPrec d (Auth user _) = showParen (d >= 11) $
-        showString "Auth {username = " . shows user
-            . showString ", password = <redacted>}"
+        showString "Auth " . showsPrec 11 user . showString " <redacted>"
     showsPrec _ NoAuth = showString "NoAuth"
 
 -- | Username for text authentication.
