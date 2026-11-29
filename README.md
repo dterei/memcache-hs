@@ -143,6 +143,10 @@ import Database.Memcache.Types (parseServerSpec)
   mc <- M.newClient [spec] M.def
 ```
 
+The `//` is required. Without it, as in `memcached:cache.example:11211` or
+`memcached:/run/memcached.sock`, a URI has no host, port or credentials, so
+`parseServerSpec` returns an error rather than the default server.
+
 The server must be started with `-Y <authfile>`, where the auth file holds one
 `username:password` line per user. This library connects without TLS, so
 credentials and all data are sent unencrypted; only rely on them within a

@@ -2583,6 +2583,15 @@ main = hspec $ do
 
     mapM_ rejects
       [ ("http://cache.example", "Must begin memcached://")
+      -- Without the "//", a URI has no authority, and so no host, port or
+      -- credentials. Each of these used to give the default server, so the
+      -- last two lost their credentials.
+      , ("memcached:", "Must begin memcached://")
+      , ("memcached:cache.example:11211", "Must begin memcached://")
+      , ("memcached:/host", "Must begin memcached://")
+      , ("memcached:/run/memcached.sock", "Must begin memcached://")
+      , ("memcached:user:pass@host", "Must begin memcached://")
+      , ("memcached:/user:secret@cache.example", "Must begin memcached://")
       , ("not a uri", "Not a valid URI")
       -- The URI parser rejects malformed escapes.
       , ("memcached://user:p%zzss@cache.example", "Not a valid URI")
@@ -2608,12 +2617,16 @@ main = hspec $ do
       , ("memcached:///run/a@b.sock", rawAtMessage)
       ]
 
-    -- Without the "//", the URI has no host, not even an empty one, so its
-    -- path is no socket. Were it one, the password of the second URI, which
-    -- is missing a slash, would be in ssHost, which show prints.
-    it "takes no Unix socket path from a URI without //" $
-      forM_ ["memcached:/run/memcached.sock", "memcached:/user:secret@cache.example"] $ \uri ->
-        fmap ssHost (parseServerSpec uri) `shouldSatisfy` either (const True) (not . isPrefixOf "/")
+    -- Whatever follows "memcached:", a URI without "//" has no host, not even
+    -- an empty one, so its path is no Unix socket either: were it one, the
+    -- password of "memcached:/user:secret@cache.example", which is missing a
+    -- slash, would be in ssHost, which show prints. The errors don't quote
+    -- the URI.
+    prop "rejects any URI without //" $
+      forAll (listOf (elements "ab1.-_~:@/?#!$&'()*+,;=") `suchThat` (not . isPrefixOf "//")) $ \rest ->
+        let result = parseServerSpec ("memcached:" <> rest)
+        in counterexample (show (fmap specFields result)) $
+             result `elem` map Left ["Must begin memcached://", "Not a valid URI"]
 
     it "gives getAddrInfo an IPv6 address it accepts" $ do
       spec <- either fail return $ parseServerSpec "memcached://[::1]:11211"
@@ -2861,6 +2874,12 @@ main = hspec $ do
   describe "ElastiCache discovery" $ do
     it "rejects an endpoint that is not a configuration endpoint" $
       isLeft (EC.parseConfigurationEndpoint "memcached://cache.example:11211") `shouldBe` True
+
+    -- Without the "//", it used to be the default server, so discovery ran
+    -- against whatever listened on 127.0.0.1:11211.
+    it "rejects a configuration endpoint without //" $
+      either Just (const Nothing) (EC.parseConfigurationEndpoint "memcached:mycluster.cfg.example:11211")
+        `shouldBe` Just "Must begin memcached://"
 
     -- With this time limit, the reply reaches the length limit long before
     -- discovery could run out of time.

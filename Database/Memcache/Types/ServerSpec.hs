@@ -65,6 +65,12 @@ data ServerSpec = ServerSpec
 
 -- | Parse a @memcached://@ URI into a @ServerSpec@.
 --
+-- The URI must have the @\/\/@ that begins its authority, even an empty one,
+-- as in @memcached:\/\/@. Without it there is no host, port or credentials to
+-- read, so @memcached:cache.example:11211@, @memcached:\/run\/memcached.sock@
+-- and @memcached:user:secret\@cache.example@ are errors, not the default
+-- server. So is a URI with another scheme.
+--
 -- The username and password are percent-decoded, so
 -- @memcached:\/\/user:p%40ss\@cache.example@ has the password @p\@ss@, and
 -- must pass 'validateCredentials'; one given without the other is ignored.
@@ -90,16 +96,20 @@ data ServerSpec = ServerSpec
 parseServerSpec :: String -> Either String ServerSpec
 parseServerSpec s = do
   uri <- note "Not a valid URI" $ parseAbsoluteURI s
-  note "Must begin memcached://" $ guard $ uriScheme uri == "memcached:"
+  -- Without the "//", a URI has no authority, and so no host, port or
+  -- credentials: "memcached:cache.example:11211" would be the default server,
+  -- with its host and port dropped.
+  authority <- note "Must begin memcached://" $ do
+    guard $ uriScheme uri == "memcached:"
+    uriAuthority uri
 
-  let mAuth = uriAuthority uri
-  auth <- maybe (pure Nothing) (readAuthentication . uriUserInfo) mAuth
+  auth <- readAuthentication (uriUserInfo authority)
   socketPath <- readSocketPath uri
 
   pure
     . maybe id setSocketPath socketPath
-    . maybe id setHost mAuth
-    . maybe id setPort mAuth
+    . setHost authority
+    . setPort authority
     . maybe id setAuth auth
     $ defaultServerSpec
 

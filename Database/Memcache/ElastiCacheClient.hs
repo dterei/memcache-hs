@@ -52,6 +52,9 @@ import UnliftIO.Exception (bracket, throwIO, throwString, tryAny, uninterruptibl
 --
 -- https://docs.aws.amazon.com/AmazonElastiCache/latest/mem-ug/AutoDiscovery.Using.html
 --
+-- The rest is read as 'parseServerSpec' reads a server, so the endpoint must
+-- begin @memcached:\/\/@, as in
+-- @memcached:\/\/mycluster.abc123.cfg.use1.cache.amazonaws.com:11211@.
 parseConfigurationEndpoint :: String -> Either String ConfigurationEndpoint
 parseConfigurationEndpoint url = do
   note "URI does not contain '.cfg'" $ guard $ ".cfg" `T.isInfixOf` T.pack url
