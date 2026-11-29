@@ -33,17 +33,29 @@ binary and UDP protocols on the server.
 
 Expected return values (like misses) are returned as part of the return type,
 while unexpected errors are thrown as exceptions. Exceptions are either of type
-'MemcacheError' or an 'IO' exception thrown by the network.
+'MemcacheError' or an 'IO' exception thrown by the network, except when
+ElastiCache discovery fails on the configuration endpoint's reply, such as an
+error reply or a configuration it can't use:
+"Database.Memcache.ElastiCacheClient"'s @newClient@ then throws a
+@StringException@ from "UnliftIO.Exception", and its documentation lists the
+cases. Settings the client can't use throw an @ErrorCall@ instead: server
+options that resource-pool rejects, such as 'soNumResources' smaller than
+'soNumStripes' with resource-pool 0.4 or later, when a client is created, and
+a Unix socket path too long for the system, when an operation connects to it.
 
 We support the following logic for handling failure in operations:
 
 * __Timeouts__: we time out any attempt at an operation that takes longer
                 than 'optsServerTimeout', including time spent waiting for a
-                free connection to the server, and consider it failed.
+                free connection to the server, and consider it failed. The
+                batches of 'getMany', 'setMany' and 'deleteMany' have that
+                time for each reply instead, as their single requests would.
 
-* __Retry__: on operation failure (a timeout, a network error, or a
+* __Retry__: on operation failure (a timeout, a network error, a
              @SERVER_ERROR@ reply whose text names no status, such as
-             memcached's proxy sends when a backend fails) we close the
+             memcached's proxy sends when a backend fails, or the
+             @ERROR Too many open connections@ that memcached sends to a new
+             connection when it is at its connection limit) we close the
              connection, if any, and retry the operation, doing this up to
              'optsServerRetries' times. Unless the attempt only ran out of time
              waiting for a free connection, we also close the server's idle
@@ -85,7 +97,10 @@ We support the following logic for handling failure in operations:
                 configurable period of time has passed, we consider the server
                 alive again and try to use it. This can lead to consistency
                 issues (stale data), but is usually fine for caching purposes
-                and is the common approach in Memcached clients.
+                and is the common approach in Memcached clients. 'flush' is
+                the exception: it goes to every server, including those marked
+                dead, so that none serves values from before the flush once it
+                is used again.
 
 Some of this behavior can be configured through the 'Options' data type. We
 also have the following concepts exposed by Memcached:
@@ -97,7 +112,7 @@ also have the following concepts exposed by Memcached:
               version matches it, except that a 'Version' of @0@ skips the
               check.
 
-  [@expiration@] Each value pair has an 'Expiration' associated with it. Once a
+  [@expiration@] Each value pair has an 'Expiration' associated with it. Once
                  a value expires, it will no longer be returned from the cache
                  until a new value for that key is set. Expirations come in two
                  forms, the first form interprets the expiration value as the
@@ -107,7 +122,31 @@ also have the following concepts exposed by Memcached:
                  is greater than 30 days however (@2592000@), the expiration
                  field is instead interpreted as a UNIX timestamp (the number
                  of seconds since epoch). The timestamp specifies the date at
-                 which the value should expire.
+                 which the value should expire, so one in the past expires it
+                 at once. memcached takes an expiration as a signed 32-bit
+                 number, so the latest timestamp it takes is @2147483647@
+                 (2^31 - 1), 03:14:07 UTC on 19 January 2038: use that or
+                 less. This client sends a larger one, up to 'maxBound', as
+                 it is, and what memcached does with it depends on its
+                 version. memcached 1.6.45 and later reject the request with
+                 @CLIENT_ERROR@, which the operation throws as
+                 v'ProtocolError' 'BadCommand', and carry out none of it:
+                 'touch' and 'gat' leave the value's expiration as it was,
+                 and 'increment' and 'decrement' fail even for a key that
+                 exists. Earlier releases do the same on a 32-bit system, but
+                 on a 64-bit one read such a number as negative, and so in
+                 the past: they report success, but the value expires at
+                 once. 'set', 'setMany', 'add', 'replace' and 'cas' return a
+                 version for a value that is already gone, 'touch' returns a
+                 version too, and 'gat' returns the value it finds, which
+                 then expires. 'increment' and 'decrement' create a missing
+                 key with the 'Initial' value and return it, but the key
+                 expires at once, so each call returns the 'Initial' value
+                 again. For those two, though, 'maxBound' isn't sent: it
+                 means that a missing key isn't created. For 'flush',
+                 memcached rejects such a time from 1.6.40 on, and 'flush'
+                 throws, flushing nothing; read as negative, the time
+                 flushes at once.
 
   [@flags@] Each value can have a small amount of fixed metadata associated
             with it beyond the value itself, these are the 'Flags'.
@@ -188,6 +227,7 @@ import           Database.Memcache.Errors
 import           Database.Memcache.Server
 import           Database.Memcache.Socket
 import           Database.Memcache.Types
+import           Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import           Database.Memcache.Util    (maxValueLength)
 
 import           Control.Exception         (uninterruptibleMask_)
@@ -198,7 +238,7 @@ import qualified Data.ByteString.Char8     as C (split, unwords)
 import           Data.Default
 import           Data.Maybe                (fromMaybe, listToMaybe)
 import           Data.Word
-import           UnliftIO.Exception        (Exception, bracket, handle, throwIO)
+import           UnliftIO.Exception        (Exception, SomeException, bracket, handle, throwIO, try)
 
 -- | A Memcached cluster client.
 type Client = Cluster
@@ -213,12 +253,12 @@ type StatResults = [(ByteString, ByteString)]
 -- opened on first use and reused across requests. A client created for each
 -- request instead opens (and, with credentials, authenticates) a new
 -- connection to every server it uses, every time. Each pool holds as many
--- connections as 'soNumResources' and 'soNumStripes' allow, one by default
--- (with resource-pool 0.3, one for each capability), so concurrent requests to
--- a server beyond that wait for a free connection. The wait counts towards
--- each attempt's 'optsServerTimeout'. If the last attempt runs out of time
--- while still waiting, the server isn't marked down; running out of time
--- afterwards is a server failure, however long the wait was.
+-- connections as 'soNumResources' and 'soNumStripes' allow, one by default,
+-- so concurrent requests to a server beyond that wait for a free connection.
+-- The wait counts towards each attempt's 'optsServerTimeout'. If the last
+-- attempt runs out of time while still waiting, the server isn't marked down;
+-- running out of time afterwards is a server failure, however long the wait
+-- was.
 --
 -- Nothing is sent until an operation needs a connection to a server. Each new
 -- connection then checks the server's version, and refuses a server older than
@@ -243,8 +283,18 @@ newClient scs = newCluster $ if null scs then [defaultServerSpec] else scs
 -- Like 'closeAll', it can't be cut short by an asynchronous exception: one
 -- that arrives while it closes connections is delivered once every server's
 -- idle connections are closed.
+--
+-- For a client made by "Database.Memcache.ElastiCacheClient"'s @newClient@,
+-- 'quit' first stops the thread that refreshes the client's servers, for good,
+-- so that no refresh replaces them once their connections are closed. A
+-- refresh in progress is abandoned, and its connection to the configuration
+-- endpoint closed. 'quit' doesn't wait for the thread to end, as the thread
+-- can't be interrupted while it looks up the endpoint's name. If the client is
+-- used after 'quit', it keeps the servers it had.
 quit :: Client -> IO ()
-quit c = getServers c >>= uninterruptibleMask_ . mapM_ closeAll
+quit c = do
+  cStopRefresh c
+  getServers c >>= uninterruptibleMask_ . mapM_ closeAll
 
 -- | Create a client with 'newClient', run an action with it, and close the
 -- client's connections with 'quit' when the action returns or throws.
@@ -281,6 +331,14 @@ get c k = do
     _ -> failResponse response "GET"
 
 -- | Fetch many keys. Missing keys are omitted from the result.
+--
+-- The requests to each server are pipelined, in batches of up to 256 keys.
+-- Each reply in a batch has its own 'optsServerTimeout', as a 'get' would:
+-- the first reply's also covers waiting for a connection and sending the
+-- batch, and each later reply's starts once the reply before it has been
+-- read. So a server that sends each reply just in time can hold a batch of
+-- /n/ keys for about /n/ + 1 timeouts per attempt, as /n/ calls to 'get'
+-- would.
 getMany :: Client -> [Key] -> IO [(Key, (Value, Flags, Version))]
 getMany c keys = do
   replies <- keyedBatchOp c [(key, getManyRequest) | key <- keys]
@@ -338,11 +396,15 @@ set c k v f e = store c k v f e 0 Set "SET"
 -- sent, so an invalid key or a value larger than 1 GiB stores nothing. Every
 -- value is therefore evaluated before the first request is sent. Each
 -- server's pairs are sent in batches of up to 256 that close early once their
--- requests reach 1 MiB (a larger request goes alone), and each batch, like a
--- 'set', must finish within 'optsServerTimeout'. When a server fails
--- part-way through, the requests it was handling are sent again, storing the
--- same values; the versions returned are from the retry. If this throws,
--- some of the pairs may have been stored.
+-- requests reach 1 MiB (a larger request goes alone). Each reply in a batch
+-- has its own 'optsServerTimeout', as a 'set' would: the first reply's also
+-- covers waiting for a connection and sending the batch, and each later
+-- reply's starts once the reply before it has been read. So a server that
+-- sends each reply just in time can hold a batch of /n/ pairs for about
+-- /n/ + 1 timeouts per attempt, as /n/ calls to 'set' would. When a server
+-- fails part-way through, the requests it was handling are sent again,
+-- storing the same values; the versions returned are from the retry. If this
+-- throws, some of the pairs may have been stored.
 setMany :: Client -> [(Key, Value, Flags, Expiration)] -> IO [(Key, Version)]
 setMany c items = do
   mapM_ (\(_, v, _, _) -> checkValue v) items
@@ -514,6 +576,12 @@ delete c k ver = do
 -- | Delete many keys, pipelining the requests to each server as 'getMany'
 -- does. The deletes are unconditional, like 'delete' with a version of @0@.
 --
+-- As in 'getMany', each reply in a batch of up to 256 keys has its own
+-- 'optsServerTimeout', the first reply's also covering waiting for a
+-- connection and sending the batch. So a server that sends each reply just in
+-- time can hold a batch of /n/ keys for about /n/ + 1 timeouts per attempt,
+-- as /n/ calls to 'delete' would.
+--
 -- This returns once each key has been deleted or found missing, without
 -- saying which: when a server fails part-way through, the requests it was
 -- handling are sent again, and the retry finds the keys the first attempt
@@ -535,15 +603,47 @@ deleteMany c keys = do
 
 -- | Remove (delete) all currently stored key-value pairs from the cluster. The
 -- expiration value can be used to cause this flush to occur in the future
--- rather than immediately. The servers are flushed in turn, and one that
--- fails, or gives a reply other than @OK@, throws and leaves the servers
--- after it unflushed.
+-- rather than immediately.
+--
+-- As with an 'Expiration', a time of up to 30 days (@2592000@) is a number of
+-- seconds from now, and a larger one a Unix time, up to @2147483647@
+-- (2^31 - 1), since memcached takes it as a signed 32-bit number. memcached
+-- 1.6.40 and later reject a time of @2147483648@ or more, 'maxBound'
+-- included, with @CLIENT_ERROR@, and flush nothing; 'flush' then throws
+-- v'ProtocolError' 'BadCommand'. Earlier releases do the same on a 32-bit
+-- system, but on a 64-bit one read such a time as negative, and flush at
+-- once, as with 'Nothing'. memcached flushes nothing, though, for a Unix time
+-- from before it started.
+--
+-- @flush_all@ is sent to every server in turn, including servers marked dead,
+-- which would otherwise keep their values and serve them once they are used
+-- again. As for any operation, each server's request is retried after a
+-- failure, and a server whose attempts all fail is marked dead, or, if it was
+-- marked already, marked again from then. A server marked dead that answers
+-- stays marked until 'optsDeadRetryDelay' has passed since it was marked. So
+-- a server that is down delays every flush, even while it is marked dead: by
+-- 'optsFailRetryDelay' before each retry, and by 'optsServerTimeout' for each
+-- attempt it doesn't answer.
+--
+-- A server that fails, or gives a reply other than @OK@, doesn't stop the
+-- servers after it from being flushed. Once every server has been tried, the
+-- first such failure is thrown, and every server that didn't fail has been
+-- flushed. 'NoServersReady' is thrown only when the client has no servers.
 flush :: Client -> Maybe Expiration -> IO ()
 flush c e = do
-  results <- allOpExpecting c "FLUSH" ["OK"] (flushRequest e)
-  forM_ results $ \(_, response) -> do
-    status <- responseStatus response
-    when (status /= NoError) $ failResponse response "FLUSH"
+  servers <- getServers c
+  when (null servers) $ throwIO (ClientError NoServersReady)
+  outcomes <- mapM flushServer servers
+  mapM_ (either throwIO return) outcomes
+  where
+    -- A server's failure is kept until every server has been tried. 'try'
+    -- lets asynchronous exceptions through, so the caller can still
+    -- interrupt the flush.
+    flushServer :: Server -> IO (Either SomeException ())
+    flushServer s = try $ do
+      response <- serverOpExpecting c "FLUSH" ["OK"] s (flushRequest e)
+      status <- responseStatus response
+      when (status /= NoError) $ failResponse response "FLUSH"
 
 -- | Return statistics on the stored key-value pairs at every available server
 -- in the cluster. The optional key can be used to select a different set of

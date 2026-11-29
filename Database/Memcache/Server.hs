@@ -69,21 +69,25 @@ serverPort = port
 --
 -- At the moment, this only applies to the @Pool@ information. This can be expanded in the future.
 --
+-- The package's bounds allow resource-pool 0.2, and 0.4 or later, but not
+-- 0.3. With 0.3, a pool has a stripe for each capability, whatever
+-- 'soNumStripes' is, and each stripe holds a share of the connections. A
+-- thread takes connections only from its own capability's stripe, so a
+-- request could wait for one while other stripes had room, and an operation
+-- that holds a connection and asks for another could wait, until it ran out
+-- of time, for the one it holds itself.
+--
 data ServerOptions
   = ServerOptions
-  -- | Maximum number of pooled connections per stripe. With resource-pool 0.3,
-  -- see 'soNumStripes'. With 0.4 or later, it is split between the stripes
-  -- instead, and must be at least 'soNumStripes', or creating the server (and
-  -- so a client) throws an @ErrorCall@. Each stripe then holds up to
-  -- 'soNumResources' divided by 'soNumStripes', rounded up with 0.4, and
-  -- rounded down or up with 0.5 so that the total is 'soNumResources'.
+  -- | Maximum number of pooled connections per stripe. With resource-pool 0.4
+  -- or later, it is split between the stripes instead, and must be at least
+  -- 'soNumStripes', or creating the server (and so a client) throws an
+  -- @ErrorCall@. Each stripe then holds up to 'soNumResources' divided by
+  -- 'soNumStripes', rounded up with 0.4, and rounded down or up with 0.5 so
+  -- that the total is 'soNumResources'.
   { soNumResources :: Int
-  -- | Number of pool stripes. With resource-pool 0.3, a pool has a stripe for
-  -- each capability instead, and each stripe holds up to 'soNumResources'
-  -- times 'soNumStripes' connections divided by the number of capabilities,
-  -- rounded up. A thread then takes connections from its own capability's
-  -- stripe, so a request can wait for one while other stripes have room. With
-  -- 0.4 and 0.5.0.0, stripes beyond the number of capabilities are never used.
+  -- | Number of pool stripes. With resource-pool 0.4 and 0.5.0.0, stripes
+  -- beyond the number of capabilities are never used.
   , soNumStripes :: Int
 #if MIN_VERSION_resource_pool(0,4,0)
   -- | Connection keep-alive duration.
@@ -100,8 +104,8 @@ data ServerOptions
 -- * 'soNumStripes': 1
 -- * 'soKeepAlive': 300 seconds
 --
--- That is, at most one connection to each server (with resource-pool 0.3, one
--- for each capability), closed once it has been idle for 300 seconds.
+-- That is, at most one connection to each server, closed once it has been
+-- idle for 300 seconds.
 defaultServerOptions :: ServerOptions
 defaultServerOptions = ServerOptions
       { soNumResources = 1
@@ -267,11 +271,16 @@ minimumVersion = (1, 6, 10)
 --
 -- An error reply, such as @CLIENT_ERROR unauthenticated@ from a server in
 -- auth-file mode when no credentials are set, throws what it throws as the
--- reply to any request. Any other reply that isn't @VERSION@ and a version of
--- at least @minimumVersion@ throws v'ProtocolError' 'UnknownOp', quoting the
--- reply and naming the minimum. Retries treat that as a client fault, like a
--- rejected command: the server's version won't change on a retry, so the
--- operation fails at once and the server isn't marked as failed.
+-- reply to any request. So the @ERROR Too many open connections@ that
+-- memcached sends to a new connection, and then closes it, when it is at its
+-- connection limit throws 'ServerError', a server failure: the operation is
+-- retried, and the server is marked as failed if every attempt gets it. With
+-- credentials, 'authenticate' reads that line first, and throws the same.
+-- Any other reply that isn't @VERSION@ and a version of at least
+-- @minimumVersion@ throws v'ProtocolError' 'UnknownOp', quoting the reply and
+-- naming the minimum. Retries treat that as a client fault, like a rejected
+-- command: the server's version won't change on a retry, so the operation
+-- fails at once and the server isn't marked as failed.
 checkVersion :: Connection -> IO ()
 checkVersion connection = do
     sendRaw connection versionRequest

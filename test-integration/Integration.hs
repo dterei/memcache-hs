@@ -8,7 +8,7 @@ import           Control.Monad            (filterM, forM, forM_, unless, void)
 import qualified Data.ByteString.Char8    as B
 import           Data.Char                (isAscii)
 import           Data.Foldable            (toList)
-import           Data.IORef               (readIORef)
+import           Data.IORef               (readIORef, writeIORef)
 import           Data.Maybe               (isJust)
 import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Database.Memcache.Client as M
@@ -58,6 +58,7 @@ main = do
           describe "three-server cluster" $ clusterSpecs clusterPorts
           describe "restarted server" $ restartSpecs path
           describe "paused server" $ pausedSpecs path
+          describe "server at its connection limit" $ connectionLimitSpecs path authfile
           describe "Unix socket" $ unixSocketSpecs path
           describe "server out of memory" $ outOfMemorySpecs fullPort
           describe "server with a 256 MiB item size limit" $ largeItemSpecs path
@@ -308,6 +309,13 @@ authSpecs port = do
     client <- M.newClient [server (M.Auth "colon" "se:cr:et")] M.def
     _ <- M.set client "integration-auth-colon" "value" 0 0
     fmap first <$> M.get client "integration-auth-colon" `shouldReturn` Just "value"
+
+  -- memcached splits the credentials it is sent at spaces only, and its auth
+  -- file ends a password only at CR, LF or NUL.
+  it "accepts a username and a password containing a tab" $ do
+    client <- M.newClient [server (M.Auth "tab\tuser" "tab\tsecret")] M.def
+    _ <- M.set client "integration-auth-tab" "value" 0 0
+    fmap first <$> M.get client "integration-auth-tab" `shouldReturn` Just "value"
  where
   server = ServerSpec "127.0.0.1" (show port)
   isBadCommand (M.ProtocolError (M.BadCommand _)) = True
@@ -359,6 +367,22 @@ clusterSpecs ports = beforeAll newClusterClient $ do
     M.flush client Nothing
     flushCounts client `shouldReturn` map (+ 1) counts
     M.getMany client keys `shouldReturn` []
+
+  -- Skipped, a server marked dead would keep its keys, and serve them once it
+  -- is used again. The test's client has every server alive, so it can count
+  -- the flushes and read every server's keys.
+  it "flushes a server marked dead" $ \client -> do
+    storeKeys client
+    counts <- flushCounts client
+    other <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth | port <- ports] M.def
+    dead : _ <- toList <$> Cluster.getServers other
+    -- A failure time in the future keeps the server marked dead.
+    writeIORef (Server.failed dead) 1e10
+    M.flush other Nothing
+    flushCounts client `shouldReturn` map (+ 1) counts
+    M.getMany client keys `shouldReturn` []
+    readIORef (Server.failed dead) `shouldReturn` 1e10
+    M.quit other
  where
   -- Keys with spaces are sent in base64.
   keys =
@@ -466,6 +490,42 @@ pausedSpecs executable = do
       threadDelay 300000
       fmap first <$> M.get other key `shouldReturn` expected
       counted `shouldReturn` earlier + 1
+
+-- | Tests against a memcached at its connection limit, which answers a new
+-- connection with ERROR Too many open connections and closes it. Each test
+-- starts a memcached that takes few connections, and holds connections to it
+-- until it turns one away.
+connectionLimitSpecs :: FilePath -> FilePath -> Spec
+connectionLimitSpecs executable authfile = do
+  it "counts a server at its connection limit against it, and uses it again once it has room" $
+    atLimit [] M.NoAuth
+
+  -- With credentials, the request sent before them, to check that the
+  -- server is in auth-file mode, gets the line.
+  it "does the same when the client has credentials" $
+    atLimit ["-Y", authfile] (M.Auth "user" "secret")
+ where
+  atLimit args auth =
+    withMemcached executable (["-c", "64"] ++ args) $ \port -> do
+      -- A server marked dead is tried again at once, so that a get shows
+      -- when memcached has room again.
+      client <- M.newClient [ServerSpec "127.0.0.1" (show port) auth]
+        M.def { M.optsFailRetryDelay = 10, M.optsDeadRetryDelay = 0 }
+      [server] <- toList <$> Cluster.getServers client
+      withConnectionsHeld port $ do
+        M.get client "integration-limit"
+          `shouldThrow` (== M.ProtocolError (M.ServerError "Too many open connections"))
+        readIORef (Server.failed server) >>= (`shouldNotBe` 0)
+      -- memcached notices the closed connections asynchronously. A try that
+      -- it turns away takes about 20 ms, wait included, so this gives it
+      -- about 5 s.
+      let untilRoom attempts = do
+            result <- try (M.get client "integration-limit")
+            case result of
+              Left (M.ProtocolError (M.ServerError _)) | attempts > (0 :: Int) ->
+                threadDelay 10000 >> untilRoom (attempts - 1)
+              _ -> result `shouldBe` Right Nothing
+      untilRoom 250
 
 -- | Tests against a memcached that listens on a Unix socket.
 unixSocketSpecs :: FilePath -> Spec
@@ -584,6 +644,36 @@ withConnectionCount port action = bracket open close $ \sock -> action (currConn
       value:_ -> read (B.unpack value)
       []      -> 0
 
+-- | Hold connections to memcached until it turns one away with ERROR Too many
+-- open connections, as it does at its connection limit, then run the action,
+-- and close the connections held once it is done. Each connection sends a
+-- version request: memcached answers it on a connection it has taken, with
+-- its version, or CLIENT_ERROR in auth-file mode, and sends the line to one
+-- it turns away whatever that sent. Fails if memcached takes 1,000
+-- connections, or closes one without a reply, or doesn't answer one within
+-- 5 s.
+withConnectionsHeld :: Int -> IO a -> IO a
+withConnectionsHeld port action = hold (1000 :: Int)
+ where
+  -- Each connection is held open until the action, run once memcached has
+  -- turned one away, is done.
+  hold attempts = bracket (socket AF_INET Stream defaultProtocol) close $ \sock -> do
+    N.connect sock (N.SockAddrInet (fromIntegral port) (tupleToHostAddress (127, 0, 0, 1)))
+    NB.sendAll sock "version\r\n"
+    reply <- timeout 5000000 (recvReply sock "")
+    case reply of
+      Just "ERROR Too many open connections\r\n" -> action
+      Just "" -> fail "memcached closed a connection without answering its version request"
+      Just _ | attempts > 1 -> hold (attempts - 1)
+      Just _ -> fail "memcached took 1,000 connections without turning one away"
+      Nothing -> fail "memcached didn't answer a version request within 5 s"
+  -- Read up to the end of the first line, or until memcached closes the
+  -- connection.
+  recvReply sock acc = do
+    chunk <- NB.recv sock 1024
+    let reply = acc <> chunk
+    if B.null chunk || "\n" `B.isSuffixOf` reply then return reply else recvReply sock reply
+
 -- | Run an action against a memcached started with the given extra
 -- arguments on a free port.
 withMemcached
@@ -668,15 +758,15 @@ withMemcacheds executable n action =
   withMemcached executable [] $ \port ->
     withMemcacheds executable (n - 1) $ \ports -> action (port : ports)
 
--- | Run an action with an auth file allowing @user@ / @secret@ and
--- @colon@ / @se:cr:et@.
+-- | Run an action with an auth file allowing @user@ / @secret@,
+-- @colon@ / @se:cr:et@, and "tab\tuser" / "tab\tsecret", which hold tabs.
 withAuthfile :: (FilePath -> IO a) -> IO a
 withAuthfile action = do
   tmp <- getTemporaryDirectory
   -- Default permissions, so a memcached that drops privileges (e.g. when
   -- started as root with -u) can still read it.
   bracket (openTempFileWithDefaultPermissions tmp "memcached-auth") (removeFile . fst) $ \(path, handle) -> do
-    hPutStr handle "user:secret\ncolon:se:cr:et\n"
+    hPutStr handle "user:secret\ncolon:se:cr:et\ntab\tuser:tab\tsecret\n"
     hClose handle
     action path
 

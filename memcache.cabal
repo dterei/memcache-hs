@@ -96,7 +96,9 @@ library
     Database.Memcache.Types
 
   other-modules:
+    Database.Memcache.Timeout
     Database.Memcache.Types.Authentication
+    Database.Memcache.Types.Cluster
     Database.Memcache.Types.Server
     Database.Memcache.Types.ServerSpec
     Database.Memcache.Util
@@ -118,7 +120,9 @@ library
     , hashable           >=1.4.2.0
     , network            >=3.1.4.0
     , network-uri        >=2.6.4.2
-    , resource-pool      >=0.2.3.2
+    -- 0.3 gives a pool a stripe for each capability, and no CI job builds
+    -- with it; see ServerOptions in Database.Memcache.Server.
+    , resource-pool      >=0.2.3.2 && (<0.3 || >=0.4)
     , text               >=1.2.5.0
     , time               >=1.11.1.1
     , unliftio           >=0.2.25.0

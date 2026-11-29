@@ -24,11 +24,12 @@ import           Data.ByteString.Unsafe    (unsafePackMallocCStringLen)
 import           Data.Char                 (isAscii, isPrint)
 import qualified Network.Socket            as N
 import qualified Network.Socket.ByteString as N
-import           Control.Concurrent        (MVar, forkIO, getNumCapabilities, killThread,
-                                            myThreadId, newEmptyMVar, putMVar, readMVar,
-                                            takeMVar, threadDelay, tryPutMVar, yield)
-import           Control.Exception         (MaskingState (..), bracket, displayException, finally,
-                                            getMaskingState, mask_, try)
+import           Control.Concurrent        (MVar, ThreadId, forkIO, getNumCapabilities,
+                                            killThread, myThreadId, newEmptyMVar, putMVar,
+                                            readMVar, takeMVar, threadDelay, tryPutMVar, yield)
+import           Control.Exception         (MaskingState (..), SomeException, bracket,
+                                            displayException, finally, getMaskingState, mask_,
+                                            try, uninterruptibleMask_)
 import           Control.Monad             (forM_, forever, replicateM_, unless, void, when,
                                             (>=>))
 import           Data.Either               (isLeft, isRight)
@@ -40,6 +41,7 @@ import           Foreign.Marshal.Alloc     (mallocBytes)
 import           GHC.Clock                 (getMonotonicTime)
 import           GHC.Conc                  (ThreadStatus (..), getAllocationCounter, threadStatus)
 import           System.IO.Error           (isDoesNotExistError)
+import           System.Mem                (performMajorGC)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
                                             asyncThreadId, cancel, mapConcurrently, wait)
@@ -266,6 +268,19 @@ main = hspec $ do
       (recvResponseFrom "ERROR\r\n" >>= responseStatus) `shouldThrow` isUnknownOp
       (recvResponseFrom "XX\r\n" >>= responseStatus) `shouldThrow` isUnknownStatus
       recvResponseFrom "\r\n" `shouldThrow` isUnknownPkt
+
+    -- memcached sends this line to a new connection, and then closes it, when
+    -- it is at its connection limit. Only that exact text is a server failure:
+    -- another server may send text after ERROR for a command it doesn't know,
+    -- which stays a rejected command, with the line kept.
+    it "maps memcached's ERROR at its connection limit to a server error, and keeps other ERROR lines" $ do
+      (recvResponseFrom "ERROR Too many open connections\r\n" >>= responseStatus)
+        `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+      forM_
+        [ "ERROR", "ERROR unknown command", "ERROR too many open connections"
+        , "ERROR Too many open connections now", "ERROR Too many" ] $ \line ->
+        (recvResponseFrom (line <> "\r\n") >>= responseStatus)
+          `shouldThrow` (== ProtocolError (UnknownOp (C.unpack line)))
 
     -- Byte 0xa0 is part of many UTF-8 characters, such as the Cyrillic Er
     -- (D0 A0) here.
@@ -494,6 +509,12 @@ main = hspec $ do
         Client.get client "key" `shouldThrow` displays
           "memcached protocol error: command rejected by server: \\ESC]0;owned\\a bad data chunk"
 
+    it "describes ERROR replies with their text" $ do
+      (recvResponseFrom "ERROR Too many open connections\r\n" >>= responseStatus)
+        `shouldThrow` displays "memcached protocol error: server error: Too many open connections"
+      (recvResponseFrom "ERROR unknown command\r\n" >>= responseStatus)
+        `shouldThrow` displays "memcached protocol error: command not recognized by server: ERROR unknown command"
+
     it "escapes bytes outside ASCII" $
       displayException (ProtocolError (E.ServerError "caf\233 \195\169"))
         `shouldBe` "memcached protocol error: server error: caf\\233 \\195\\169"
@@ -559,6 +580,18 @@ main = hspec $ do
     it "returns a repeated key once per hit" $
       withClient [MR "VA 1 f0 c1 O0\r\na\r\n", Noop, MR "VA 1 f0 c1 O2\r\na\r\n", MR "MN\r\n"] $ \client ->
         Client.getMany client ["key", "other", "key"] `shouldReturn` [("key", ("a", 0, 1)), ("key", ("a", 0, 1))]
+
+    -- A server's sid hashes its host and port, so two servers can have the
+    -- same sid. They are still two servers, and each gets its own keys.
+    -- Where the requests went is checked first, as the batch fails if both
+    -- keys go to one server.
+    it "sends each server its own keys when their sids are equal" $
+      withSameSidClient [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $
+        \a b client -> do
+          result <- tryIO (Client.getMany client ["a1", "b1"])
+          mockRequests a `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+          mockRequests b `shouldReturn` ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"]
+          result `shouldBe` Right [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
 
     -- A batch is written whole before its replies are read, so it must be
     -- small enough that the replies can't fill the socket buffers first,
@@ -760,6 +793,14 @@ main = hspec $ do
             , "ms a1 1 F0 T0 MS c O0\r\nx\r\n", "ms a2 1 F0 T0 MS c O2\r\nz\r\n", "mn\r\n" ]
           mockRequests b `shouldReturn` ["version\r\n", "ms b1 1 F0 T0 MS c O1\r\ny\r\n", "mn\r\n"]
 
+    -- As for getMany, two servers with the same sid each get their own pairs.
+    it "sends each server its own pairs when their sids are equal" $
+      withSameSidClient [MR "HD c1 O0\r\n", MR "MN\r\n"] [MR "HD c2 O1\r\n", MR "MN\r\n"] $ \a b client -> do
+        result <- tryIO (Client.setMany client [("a1", "x", 0, 0), ("b1", "y", 0, 0)])
+        mockRequests a `shouldReturn` ["version\r\n", "ms a1 1 F0 T0 MS c O0\r\nx\r\n", "mn\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "ms b1 1 F0 T0 MS c O1\r\ny\r\n", "mn\r\n"]
+        result `shouldBe` Right [("a1", 1), ("b1", 2)]
+
     it "checks every key before sending anything" $
       withServerAndClient [MR "HD c1 O0\r\n", MR "MN\r\n"] $ \server client -> do
         Client.setMany client [("key", "v", 0, 0), (C.replicate 251 'a', "v", 0, 0)]
@@ -831,6 +872,14 @@ main = hspec $ do
         Client.deleteMany client ["a1", "b1"] `shouldReturn` ()
         mockRequests a `shouldReturn` ["version\r\n", "md a1 O0\r\n", "mn\r\n"]
         mockRequests b `shouldReturn` ["version\r\n", "md b1 O1\r\n", "mn\r\n"]
+
+    -- As for getMany, two servers with the same sid each get their own keys.
+    it "sends each server its own keys when their sids are equal" $
+      withSameSidClient [MR "HD O0\r\n", MR "MN\r\n"] [MR "HD O1\r\n", MR "MN\r\n"] $ \a b client -> do
+        result <- tryIO (Client.deleteMany client ["a1", "b1"])
+        mockRequests a `shouldReturn` ["version\r\n", "md a1 O0\r\n", "mn\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "md b1 O1\r\n", "mn\r\n"]
+        result `shouldBe` Right ()
 
     -- As for getMany, a batch holds at most 256 requests.
     it "closes a batch once it holds 256 requests" $ do
@@ -1701,6 +1750,88 @@ main = hspec $ do
           waitForRequests server 2 `shouldReturn` ["version\r\n", "md key\r\n"]
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
 
+    -- A batch's first reply's timeout covers the wait for the connection too,
+    -- as a single request's does. As above, the getMany waits 500 ms for the
+    -- only connection, and the mock takes 800 ms over the first reply, so the
+    -- getMany runs out of its 1 s using the connection, and its only attempt
+    -- marks the server dead. The mock may read the batch's mn once that
+    -- reply is sent.
+    it "counts the wait for the connection towards the timeout of a batch's first reply" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+        [DelayMS 800 (MR "VA 1 c1 O0\r\na\r\n"), MR "MN\r\n"] $ \server client -> do
+          [s] <- toList <$> Cluster.getServers client
+          held <- newEmptyMVar
+          release <- newEmptyMVar
+          holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> takeMVar release
+          takeMVar held
+          getting <- async $ Client.getMany client ["one"]
+          waitUntilBlocked getting
+          threadDelay 500000
+          putMVar release ()
+          wait holder
+          wait getting `shouldThrow` (== ClientError Timeout)
+          take 2 <$> waitForRequests server 2 `shouldReturn` ["version\r\n", "mg one v f c q O0\r\n"]
+          readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- In a batch, each reply has a timeout of its own, as the single
+    -- requests the batch stands for would. Here the mock takes 200 ms over
+    -- each of the four replies to a batch of three requests and its mn: each
+    -- comes well within its 500 ms, though the batch takes 800 ms. Its only
+    -- attempt must succeed, having sent the batch once.
+    forM_
+      [ ("getMany",
+          \c -> Client.getMany c ["one", "two", "three"]
+            `shouldReturn` [("one", ("a", 0, 1)), ("two", ("b", 0, 2)), ("three", ("c", 0, 3))],
+          ["VA 1 c1 O0\r\na\r\n", "VA 1 c2 O1\r\nb\r\n", "VA 1 c3 O2\r\nc\r\n"],
+          ["mg one v f c q O0\r\n", "mg two v f c q O1\r\n", "mg three v f c q O2\r\n"])
+      , ("setMany",
+          \c -> Client.setMany c [("one", "a", 0, 0), ("two", "b", 0, 0), ("three", "c", 0, 0)]
+            `shouldReturn` [("one", 1), ("two", 2), ("three", 3)],
+          ["HD c1 O0\r\n", "HD c2 O1\r\n", "HD c3 O2\r\n"],
+          ["ms one 1 F0 T0 MS c O0\r\na\r\n", "ms two 1 F0 T0 MS c O1\r\nb\r\n", "ms three 1 F0 T0 MS c O2\r\nc\r\n"])
+      , ("deleteMany",
+          \c -> Client.deleteMany c ["one", "two", "three"],
+          ["HD O0\r\n", "NF O1\r\n", "HD O2\r\n"],
+          ["md one O0\r\n", "md two O1\r\n", "md three O2\r\n"])
+      ] $ \(operation, run, replies, requests) ->
+      it ("gives each reply to a " <> operation <> " batch a timeout of its own") $
+        withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+          (map (DelayMS 200 . MR) (replies ++ ["MN\r\n"])) $ \server client -> do
+            [s] <- toList <$> Cluster.getServers client
+            run client
+            mockRequests server `shouldReturn` "version\r\n" : requests ++ ["mn\r\n"]
+            readIORef (Server.failed s) `shouldReturn` 0
+
+    -- A reply that never comes still times out, a timeout after the reply
+    -- before it was read. Here the mock answers the first request after
+    -- 200 ms and never answers the second, so the only attempt runs out of
+    -- time 700 ms in at the earliest, where one timeout for the whole batch
+    -- ran out after 500 ms, and marks the server dead. The extra Noop keeps
+    -- the mock reading, so the attempt times out rather than reading the end
+    -- of the connection.
+    it "times out a batch whose next reply never comes, a timeout after the reply before it" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+        [DelayMS 200 (MR "VA 1 c1 O0\r\na\r\n"), Noop, Noop, Noop] $ \server client -> do
+          [s] <- toList <$> Cluster.getServers client
+          start <- getMonotonicTime
+          timeout 5000000 (Client.getMany client ["one", "two"]) `shouldThrow` (== ClientError Timeout)
+          end <- getMonotonicTime
+          (end - start) `shouldSatisfy` (>= 0.65)
+          readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+          mockRequests server `shouldReturn`
+            ["version\r\n", "mg one v f c q O0\r\n", "mg two v f c q O1\r\n", "mn\r\n"]
+
+    -- A reply's timeout doesn't start again while the reply comes in
+    -- pieces. Here the first reply's line comes at once, but its value comes
+    -- a byte at a time, 250 ms apart, as the mock reads each of the batch's
+    -- later requests: it would take 1 s, twice the reply's 500 ms.
+    it "times out a batch reply that trickles in for longer than its timeout" $
+      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+        (MR "VA 4 c1 O0\r\n" : replicate 3 (DelayMS 250 (MR "x")) ++ [DelayMS 250 (MR "x\r\nMN\r\n")]) $
+        \_ client ->
+          timeout 5000000 (Client.getMany client ["one", "two", "three", "four"])
+            `shouldThrow` (== ClientError Timeout)
+
     -- The last attempt decides whether the server is marked dead. Here the
     -- first attempt times out waiting for the connection, which another
     -- thread holds for 800 ms. The second attempt starts 1 s later, gets the
@@ -2333,6 +2464,27 @@ main = hspec $ do
         _ <- forkIO $ N.sendAll right "VERSION 1.6\r\n"
         Auth.authenticate connection (Auth.Auth "user" "pass") `shouldThrow` isInvalidAuthentication
 
+    -- Only VERSION shows that the server isn't in auth-file mode. memcached
+    -- at its connection limit answers the probe with its ERROR line, and that
+    -- must stay a server failure. An error reply throws as it would for any
+    -- request, and any other reply, even with a code that responseStatus
+    -- doesn't know, throws UnknownOp quoting it, as in the version check.
+    -- None sends the credentials.
+    forM_
+      [ ("ERROR Too many open connections", ProtocolError (E.ServerError "Too many open connections"))
+      , ("ERROR", ProtocolError (UnknownOp "ERROR"))
+      , ("SERVER_ERROR backend failure", ProtocolError (E.ServerError "backend failure"))
+      , ("HD", ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"HD\""))
+      , ("XX 1", ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"XX 1\"")) ] $
+      \(reply, err) ->
+        it ("throws for the probe's reply " <> show reply <> ", without sending the credentials") $
+          bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, right) -> do
+            connection <- newConnection left
+            _ <- forkIO $ N.sendAll right (reply <> "\r\n")
+            Auth.authenticate connection (Auth.Auth "user" "pass") `shouldThrow` (== err)
+            N.shutdown left N.ShutdownSend
+            recvExactly right 1024 `shouldReturn` "version\r\n"
+
     it "rejects credentials containing delimiters before contacting the server" $
       bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, _) -> do
         connection <- newConnection left
@@ -2347,10 +2499,15 @@ main = hspec $ do
       Auth.validateCredentials "user" "pass" `shouldBe` Right ()
       -- memcached's auth file splits each line at its first ':'.
       Auth.validateCredentials "user" "pa:ss" `shouldBe` Right ()
+      -- memcached splits the credentials it is sent at spaces only, and its
+      -- auth file ends a password only at CR, LF or NUL, so a tab is part of
+      -- either.
+      Auth.validateCredentials "us\ter" "pass" `shouldBe` Right ()
+      Auth.validateCredentials "user" "pa\tss" `shouldBe` Right ()
       mapM_ (\c -> Auth.validateCredentials ("us" <> c <> "er") "pass" `shouldSatisfy` isLeft)
-        [" ", "\t", "\r", "\n", "\0", ":"]
+        [" ", "\r", "\n", "\0", ":"]
       mapM_ (\c -> Auth.validateCredentials "user" ("pa" <> c <> "ss") `shouldSatisfy` isLeft)
-        [" ", "\t", "\r", "\n", "\0"]
+        [" ", "\r", "\n", "\0"]
 
     it "authenticates each new client connection" $
       withMockServer (authExchange ++ [supported, MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server -> do
@@ -2371,6 +2528,48 @@ main = hspec $ do
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
         mockRequests server `shouldReturn`
           authRequests ++ authRequests ++ ["version\r\n", "mg key v f c\r\n"]
+
+    -- memcached at its connection limit answers every new connection with
+    -- its ERROR line, and closes it, so with credentials the probe gets the
+    -- line. That is a server failure, not a server outside auth-file mode:
+    -- the get is retried on a new connection, which authenticates as usual.
+    it "retries when memcached at its connection limit answers the probe" $
+      withMockServer ([atLimit] ++ authExchange ++ [supported, MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
+        mockRequests server `shouldReturn` ["version\r\n"] ++ authRequests ++ ["version\r\n", "mg key v f c\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
+    -- The reply left over is for credentials that must never be sent.
+    it "marks the server dead once memcached at its connection limit answers every probe" $
+      withMockServer [atLimit, atLimit, MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+        mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- A server that doesn't know version would refuse it once authenticated,
+    -- too: a rejected command, not a server failure.
+    it "throws an ERROR reply to the probe as it would for any request" $
+      withMockServer [MR "ERROR\r\n", MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key" `shouldThrow` (== ProtocolError (UnknownOp "ERROR"))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
+    -- Without credentials, the version check refuses the same reply, and
+    -- neither retries nor marks the server dead: a retry would get it again.
+    it "refuses a server that answers the probe with neither an error nor VERSION, as the version check does" $
+      withMockServer [MR "HD\r\n", MR "STORED\r\n"] $ \server -> do
+        client <- Client.newClient [withCredentials server] fastFailover
+        Client.get client "key"
+          `shouldThrow` (== ProtocolError (UnknownOp "Expected VERSION or CLIENT_ERROR, got: \"HD\""))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
 
   -- Older servers don't read the data block of the meta set this client
   -- sends, so they run the value's bytes as commands. The client must not
@@ -2432,6 +2631,15 @@ main = hspec $ do
         Client.set client "key" "value" 0 0 `shouldThrow` (== ProtocolError (UnknownOp "ERROR"))
         mockRequests server `shouldReturn` ["version\r\n"]
 
+    it "keeps the text of an ERROR reply to version, and neither retries it nor marks the server dead" $
+      withMockServer [MR "ERROR unknown command\r\n", MR "HD c1\r\n"] $ \server -> do
+        client <- Client.newClient [mockServerSpec server] Client.def
+        Client.set client "key" "value" 0 0
+          `shouldThrow` (== ProtocolError (UnknownOp "ERROR unknown command"))
+        mockRequests server `shouldReturn` ["version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) `shouldReturn` 0
+
     -- A SERVER_ERROR whose text names no status is a server failure, as for
     -- any request: the operation is retried, on a new connection that asks
     -- for the version again, and once every attempt has failed, the server
@@ -2445,6 +2653,29 @@ main = hspec $ do
           mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
           [s] <- toList <$> Cluster.getServers client
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- memcached at its connection limit answers a new connection with its
+    -- ERROR line and closes it. That is a server failure, as a refused
+    -- connection is, and nothing has been sent yet, so the operation is
+    -- retried, even an increment, which is sent once.
+    forM_ [("a get", getOnce, "mg key v f c\r\n"), ("an increment", incrementOnce, "ma key D1 MI v c N0 J0\r\n")] $
+      \(name, (run, reply), request) ->
+        it ("retries " <> name <> " when memcached at its connection limit answers version") $
+          withMockServer [atLimit, supported, MR reply] $ \server -> do
+            client <- Client.newClient [mockServerSpec server] fastFailover
+            run client
+            mockRequests server `shouldReturn` ["version\r\n", "version\r\n", request]
+            [s] <- toList <$> Cluster.getServers client
+            readIORef (Server.failed s) `shouldReturn` 0
+
+    it "marks the server dead once memcached at its connection limit answers every attempt" $
+      withMockServer [atLimit, atLimit, MR "HD c1\r\n"] $ \server -> do
+        client <- Client.newClient [mockServerSpec server] fastFailover
+        Client.set client "key" "value" 0 0
+          `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+        mockRequests server `shouldReturn` ["version\r\n", "version\r\n"]
+        [s] <- toList <$> Cluster.getServers client
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
 
     -- stats closes the connection it reads a reply from, so each stats opens
     -- a new connection, which checks the version like any other. Here the
@@ -2622,6 +2853,15 @@ main = hspec $ do
 
     mapM_ rejects
       [ ("http://cache.example", "Must begin memcached://")
+      -- Without the "//", a URI has no authority, and so no host, port or
+      -- credentials. Each of these used to give the default server, so the
+      -- last two lost their credentials.
+      , ("memcached:", "Must begin memcached://")
+      , ("memcached:cache.example:11211", "Must begin memcached://")
+      , ("memcached:/host", "Must begin memcached://")
+      , ("memcached:/run/memcached.sock", "Must begin memcached://")
+      , ("memcached:user:pass@host", "Must begin memcached://")
+      , ("memcached:/user:secret@cache.example", "Must begin memcached://")
       , ("not a uri", "Not a valid URI")
       -- The URI parser rejects malformed escapes.
       , ("memcached://user:p%zzss@cache.example", "Not a valid URI")
@@ -2647,12 +2887,16 @@ main = hspec $ do
       , ("memcached:///run/a@b.sock", rawAtMessage)
       ]
 
-    -- Without the "//", the URI has no host, not even an empty one, so its
-    -- path is no socket. Were it one, the password of the second URI, which
-    -- is missing a slash, would be in ssHost, which show prints.
-    it "takes no Unix socket path from a URI without //" $
-      forM_ ["memcached:/run/memcached.sock", "memcached:/user:secret@cache.example"] $ \uri ->
-        fmap ssHost (parseServerSpec uri) `shouldSatisfy` either (const True) (not . isPrefixOf "/")
+    -- Whatever follows "memcached:", a URI without "//" has no host, not even
+    -- an empty one, so its path is no Unix socket either: were it one, the
+    -- password of "memcached:/user:secret@cache.example", which is missing a
+    -- slash, would be in ssHost, which show prints. The errors don't quote
+    -- the URI.
+    prop "rejects any URI without //" $
+      forAll (listOf (elements "ab1.-_~:@/?#!$&'()*+,;=") `suchThat` (not . isPrefixOf "//")) $ \rest ->
+        let result = parseServerSpec ("memcached:" <> rest)
+        in counterexample (show (fmap specFields result)) $
+             result `elem` map Left ["Must begin memcached://", "Not a valid URI"]
 
     it "gives getAddrInfo an IPv6 address it accepts" $ do
       spec <- either fail return $ parseServerSpec "memcached://[::1]:11211"
@@ -2705,6 +2949,27 @@ main = hspec $ do
       optionFields Client.defaultOptions `shouldBe` optionFields Client.def
 
   describe "clusters" $ do
+    -- A server's sid hashes its host and port, so two servers can have the
+    -- same sid, as a record update gives them here. They are still different
+    -- servers, ordered by host and then port.
+    it "tells servers apart by host and port when their sids are equal" $ do
+      let server host port = Server.newServerDefault Server.defaultServerOptions (ServerSpec host port Auth.NoAuth)
+          withSid n s = s { Server.sid = n }
+      a <- withSid 2 <$> server "cache1.example" "11211"
+      b <- withSid 2 <$> server "cache2.example" "11211"
+      c <- withSid 2 <$> server "cache1.example" "11212"
+      d <- withSid 1 <$> server "cache9.example" "11211"
+      [a == b, a == c, b == c] `shouldBe` [False, False, False]
+      [compare a b, compare a c, compare c b] `shouldBe` [LT, LT, LT]
+      -- A lower sid still comes first, whatever the host, and another sid
+      -- makes another server, even with the same host and port.
+      compare d a `shouldBe` LT
+      (withSid 1 a == a, compare (withSid 1 a) a) `shouldBe` (False, LT)
+      -- Servers made for the same host and port are equal.
+      e <- server "cache1.example" "11211"
+      e' <- server "cache1.example" "11211"
+      (e == e', compare e e') `shouldBe` (True, EQ)
+
     it "fails over to another server once one is marked dead" $
       withMockMemcached supportedVersion [MR "VA 1 f0 c1\r\nA\r\n", CloseConnection, CloseConnection] $ \a ->
       withMockMemcached supportedVersion [MR "VA 1 f0 c1\r\nB\r\n", CloseConnection, CloseConnection] $ \b -> do
@@ -2717,13 +2982,33 @@ main = hspec $ do
         second <- Client.get client "key"
         map (fmap fst3) [first, second] `shouldSatisfy` (`elem` [[Just "A", Just "B"], [Just "B", Just "A"]])
 
+    -- Each server serves one get, then answers new connections as memcached
+    -- does once it is at its connection limit.
+    it "fails over from a server at its connection limit" $
+      withMockServer [supported, MR "VA 1 f0 c1\r\nA\r\n", atLimit, atLimit] $ \a ->
+      withMockServer [supported, MR "VA 1 f0 c1\r\nB\r\n", atLimit, atLimit] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] fastFailover
+        first <- Client.get client "key"
+        -- Close the connection the get left in the pool, so that the next
+        -- get to that server opens a new one.
+        Client.quit client
+        Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+        second <- Client.get client "key"
+        map (fmap fst3) [first, second] `shouldSatisfy` (`elem` [[Just "A", Just "B"], [Just "B", Just "A"]])
+
     it "throws NoServersReady once every server is dead" $
       withMockMemcached supportedVersion [CloseConnection, CloseConnection] $ \a -> do
         client <- Client.newClient [mockServerSpec a] fastFailover
         Client.get client "key" `shouldThrow` isUnexpectedEOF
         Client.get client "key" `shouldThrow` (== ClientError NoServersReady)
-        Client.flush client Nothing `shouldThrow` (== ClientError NoServersReady)
         Client.version client `shouldThrow` (== ClientError NoServersReady)
+
+    -- flush goes to servers marked dead too, so it throws NoServersReady only
+    -- when there are no servers at all.
+    it "throws NoServersReady from flush when there are no servers" $ do
+      client <- Client.newClient [] Client.def
+      Client.flush (Cluster.setServers client (Right mempty)) Nothing
+        `shouldThrow` (== ClientError NoServersReady)
 
     it "flushes every server" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
@@ -2733,11 +3018,78 @@ main = hspec $ do
         mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
         mockRequests b `shouldReturn` ["version\r\n", "flush_all\r\n"]
 
-    it "stops flushing at a server whose reply is rejected" $
+    -- Skipped, a server marked dead would keep its values, and serve them once
+    -- it is used again. Answering the flush doesn't clear its mark.
+    it "flushes a server marked dead, which stays marked dead" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] Client.def
+        [dead, _] <- toList <$> Cluster.getServers client
+        -- A failure time in the future keeps the server marked dead.
+        writeIORef (Server.failed dead) 1e10
+        Client.flush client Nothing
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        readIORef (Server.failed dead) `shouldReturn` 1e10
+
+    -- A server marked dead gets the usual retries, and if they all fail, it
+    -- is marked dead again from the new failure: neither 0 nor its old mark.
+    it "retries flushing a server marked dead, and marks it again if it fails" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [CloseConnection, CloseConnection] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] fastFailover
+        [_, dead] <- toList <$> Cluster.getServers client
+        writeIORef (Server.failed dead) 1e10
+        Client.flush client Nothing `shouldThrow` isUnexpectedEOF
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` concat (replicate 2 ["version\r\n", "flush_all\r\n"])
+        readIORef (Server.failed dead) >>= (`shouldSatisfy` (\t -> t /= 0 && t < 1e10))
+
+    -- b drops both of its connections, so both its attempts fail, and it is
+    -- marked dead. c is flushed all the same, and only then is b's failure
+    -- thrown.
+    it "flushes the servers after one that fails, then throws its failure" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [CloseConnection, CloseConnection] $ \b ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \c -> do
+        client <- Client.newClient (map mockServerSpec [a, b, c]) fastFailover
+        Client.flush client Nothing `shouldThrow` isUnexpectedEOF
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` concat (replicate 2 ["version\r\n", "flush_all\r\n"])
+        mockRequests c `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        servers <- toList <$> Cluster.getServers client
+        map (/= 0) <$> mapM (readIORef . Server.failed) servers `shouldReturn` [False, True, False]
+
+    -- a's reply is rejected, and c's is an error reply. b and c are flushed
+    -- all the same, and a's failure, the first, is thrown.
+    it "throws the first server's failure once every server has been tried" $
+      withMockMemcached supportedVersion [MR "HD\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached supportedVersion [MR "CLIENT_ERROR bad command line format\r\n"] $ \c -> do
+        client <- Client.newClient (map mockServerSpec [a, b, c]) Client.def
+        Client.flush client Nothing
+          `shouldThrow` (== ProtocolError (UnexpectedResponse "Expected FLUSH, got: \"HD\""))
+        forM_ [a, b, c] $ \server -> mockRequests server `shouldReturn` ["version\r\n", "flush_all\r\n"]
+
+    -- A cancel isn't kept like a server's failure: it ends the flush at once,
+    -- while the flush waits for a's reply, so b is never sent anything.
+    it "stops flushing at once when cancelled" $
+      withMockMemcached supportedVersion [DelayMS 5000 (MR "OK\r\n")] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b]
+          Client.def { Client.optsServerTimeout = 10000 }
+        flushing <- async $ Client.flush client Nothing
+        waitForRequests a 2 `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        cancel flushing
+        mockRequests b `shouldReturn` []
+
+    -- flush used allOpExpecting, which still stops at a server whose reply
+    -- it rejects.
+    it "stops allOpExpecting at a server whose reply is rejected" $
       withMockMemcached supportedVersion [MR "HD\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "HD\r\n"] $ \b -> do
         client <- Client.newClient [mockServerSpec a, mockServerSpec b] Client.def
-        Client.flush client Nothing
+        Cluster.allOpExpecting client "FLUSH" ["OK"] (flushRequest Nothing)
           `shouldThrow` (== ProtocolError (UnexpectedResponse "Expected FLUSH, got: \"HD\""))
         requests <- (++) <$> mockRequests a <*> mockRequests b
         requests `shouldBe` ["version\r\n", "flush_all\r\n"]
@@ -2900,6 +3252,12 @@ main = hspec $ do
   describe "ElastiCache discovery" $ do
     it "rejects an endpoint that is not a configuration endpoint" $
       isLeft (EC.parseConfigurationEndpoint "memcached://cache.example:11211") `shouldBe` True
+
+    -- Without the "//", it used to be the default server, so discovery ran
+    -- against whatever listened on 127.0.0.1:11211.
+    it "rejects a configuration endpoint without //" $
+      either Just (const Nothing) (EC.parseConfigurationEndpoint "memcached:mycluster.cfg.example:11211")
+        `shouldBe` Just "Must begin memcached://"
 
     -- With this time limit, the reply reaches the length limit long before
     -- discovery could run out of time.
@@ -3402,6 +3760,170 @@ main = hspec $ do
         waitFor 2 (length <$> Cluster.getServers client) `shouldReturn` 2
         readIORef states `shouldReturn` [Unmasked, Unmasked]
 
+    -- After the first refresh, the endpoint stops answering, so the second
+    -- refresh waits for a reply, for up to 10 s. quit stops the refresh
+    -- thread: that refresh is abandoned, closing its connection, and no
+    -- refresh follows it.
+    it "stops refreshing when the client is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a] ++ noReplies) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        (recording, refreshThreads) <- recordingThreads opts
+        client <- EC.newClient recording tenMs (endpoint cfg)
+        start
+        -- The second refresh has asked for the version. Each refresh
+        -- connects to the endpoint afresh, and each new connection first
+        -- checks its version.
+        waitFor 8 (length <$> mockRequests cfg) `shouldReturn` 8
+        Client.quit client
+        [thread] <- refreshThreads
+        waitFor True (threadEnded thread) `shouldReturn` True
+        -- The first discovery's connection, the first refresh's, and the
+        -- waiting refresh's.
+        waitFor 3 (mockClosed cfg) `shouldReturn` 3
+        -- Ten intervals later, no refresh has followed.
+        threadDelay 100000
+        length <$> mockRequests cfg `shouldReturn` 8
+
+    -- The first refresh lists b, and making b's server waits until the test
+    -- lets it go on, with the refresh's connection to the endpoint back in
+    -- its pool. The client is quit meanwhile. The refresh is abandoned,
+    -- closing that connection, and the servers stay as they were: no refresh
+    -- may replace them once quit has closed their connections.
+    it "abandons a refresh in progress when the client is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        kept <- newIORef []
+        let holdB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $ readMVar held
+              servers <- Client.optsServerSpecsToServers Client.def serverOptions specs
+              atomicModifyIORef' kept (\earlier -> (servers ++ earlier, ()))
+              return servers
+            holding = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+        withDiscovery holding $ \opts start made -> do
+          client <- EC.newClient opts tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          Client.quit client
+          -- The first discovery's connection, and the refresh's.
+          waitFor 2 (mockClosed cfg) `shouldReturn` 2
+          putMVar held ()
+          threadDelay 100000
+          length <$> Cluster.getServers client `shouldReturn` 1
+          -- Checked last, so that every server made, the refresh thread's
+          -- server for the endpoint among them, stays reachable until now,
+          -- and the garbage collector can't close the refresh's connection in
+          -- place of the client.
+          length <$> readIORef kept `shouldReturn` 3
+
+    -- The first refresh lists b, and making b's server waits, catching every
+    -- exception, as code that catches SomeException does. So it swallows the
+    -- kill that quit sends, and the refresh goes on to the swap. The flag
+    -- that quit sets keeps the refresh from replacing the servers, and the
+    -- thread ends.
+    it "replaces no servers after quit when the server constructor catches the kill" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        let catchB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $
+                void (try (readMVar held) :: IO (Either SomeException ()))
+              Client.optsServerSpecsToServers Client.def serverOptions specs
+            catching = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = catchB }
+        withDiscovery catching $ \opts start made -> do
+          (recording, refreshThreads) <- recordingThreads opts
+          client <- EC.newClient recording tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          [thread] <- refreshThreads
+          -- Quit once the refresh waits to make b's server, so that the kill
+          -- reaches it there.
+          waitUntilThreadBlocked thread
+          Client.quit client
+          waitFor True (threadEnded thread) `shouldReturn` True
+          length <$> Cluster.getServers client `shouldReturn` 1
+
+    -- Making b's server waits with asynchronous exceptions masked
+    -- uninterruptibly, so that the refresh thread can't be interrupted, as
+    -- while it looks the endpoint's name up, and the client is quit
+    -- meanwhile. quit returns at once all the same, and the kill lands once
+    -- the wait is over. If the thread that sends the kill runs late, the
+    -- refresh reaches the swap first, and the flag stops the swap. Either
+    -- way, the refresh replaces no servers, and its connection is closed.
+    it "returns from quit at once while the refresh thread can't be interrupted" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached "1.6.12" (refreshTo [a] ++ refreshTo [a, b] ++ noReplies) $ \cfg -> do
+        held <- newEmptyMVar
+        let holdB serverOptions specs = do
+              when (specs == [mockServerSpec b]) $ uninterruptibleMask_ (readMVar held)
+              Client.optsServerSpecsToServers Client.def serverOptions specs
+            holding = Client.def
+              { Client.optsServerTimeout = 10000, Client.optsServerSpecsToServers = holdB }
+        withDiscovery holding $ \opts start made -> do
+          (recording, refreshThreads) <- recordingThreads opts
+          client <- EC.newClient recording tenMs (endpoint cfg)
+          start
+          waitFor True (elem [mockServerSpec b] <$> made) `shouldReturn` True
+          [thread] <- refreshThreads
+          waitUntilThreadBlocked thread
+          -- A quit that waited for the thread would wait until b's server
+          -- could be made: let that happen after 3 s, so that such a quit
+          -- fails the test rather than hangs it.
+          release <- forkIO $ threadDelay 3000000 >> void (tryPutMVar held ())
+          timeout 1000000 (Client.quit client) `shouldReturn` Just ()
+          void (tryPutMVar held ())
+          killThread release
+          waitFor True (threadEnded thread) `shouldReturn` True
+          -- The first discovery's connection, and the refresh's.
+          waitFor 2 (mockClosed cfg) `shouldReturn` 2
+          length <$> Cluster.getServers client `shouldReturn` 1
+
+    -- A cluster made from the client by setServers has servers of its own,
+    -- which the refresh thread doesn't replace, so quitting it leaves the
+    -- thread refreshing the client's servers.
+    it "keeps refreshing when a cluster made from the client by setServers is quit" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (cycle (refreshTo [a])) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        client <- EC.newClient opts tenMs (endpoint cfg)
+        other <- Cluster.setServers client . Right <$> Cluster.getServers client
+        start
+        waitFor True ((>= 6) . length <$> mockRequests cfg) `shouldReturn` True
+        Client.quit other
+        -- Two more refreshes, each with three requests on a connection of its
+        -- own.
+        requests <- length <$> mockRequests cfg
+        waitFor True ((>= requests + 6) . length <$> mockRequests cfg) `shouldReturn` True
+        keepReachable client
+
+    -- The refresh thread doesn't keep the client reachable, so it stops once
+    -- the client has been garbage collected, leaving no connection to the
+    -- endpoint open. Every refresh here works, and the client is used until
+    -- the thread has refreshed twice.
+    it "stops refreshing once the client is garbage collected" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached "1.6.12" (cycle (refreshTo [a])) $ \cfg ->
+      withDiscovery Client.def { Client.optsServerTimeout = 10000 } $ \opts start _ -> do
+        (recording, refreshThreads) <- recordingThreads opts
+        client <- EC.newClient recording tenMs (endpoint cfg)
+        start
+        waitFor True ((>= 9) . length <$> mockRequests cfg) `shouldReturn` True
+        keepReachable client
+        [thread] <- refreshThreads
+        -- A collection while the thread swaps in servers finds the client
+        -- reachable, so collect until the thread has ended.
+        waitFor True (performMajorGC >> threadDelay 10000 >> threadEnded thread) `shouldReturn` True
+        -- Each connection to the endpoint got three requests, and the client
+        -- closed every one.
+        connections <- (`div` 3) . length <$> mockRequests cfg
+        waitFor connections (mockClosed cfg) `shouldReturn` connections
+
     it "keeps the connections of nodes still listed" $
       withMockMemcached supportedVersion [MR "OK\r\n", MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
@@ -3464,6 +3986,10 @@ main = hspec $ do
         -- The flush isn't interrupted: it gets a's reply.
         wait flushing
         waitFor 1 (mockClosed a) `shouldReturn` 1
+        -- The refresh thread stops once the client has been garbage
+        -- collected, so keep the client reachable until the refreshes are
+        -- done.
+        keepReachable client
 
     -- The endpoint's name leads to one of the nodes, so once ElastiCache
     -- replaces that node, a connection to the endpoint made before then may
@@ -3487,6 +4013,10 @@ main = hspec $ do
         -- The client closed the connections of both refreshes once they were
         -- done, rather than leave them open.
         waitFor 2 (mockClosed cfg) `shouldReturn` 2
+        -- The refresh thread stops once the client has been garbage
+        -- collected, so keep the client reachable until the refreshes are
+        -- done.
+        keepReachable client
 
     -- Making b's server fails, so the first refresh fails after it has read
     -- the endpoint's reply, with the connection back in the pool. The
@@ -3678,6 +4208,12 @@ main = hspec $ do
     authRequests = ["version\r\n", "set auth 0 0 9\r\nuser pass\r\n"]
     withCredentials server = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
     supported = MR ("VERSION " <> supportedVersion <> "\r\n")
+    -- memcached at its connection limit sends a new connection this line and
+    -- closes it, without waiting for a request. The mock waits for the
+    -- client's first request, the version check or the auth probe, so that
+    -- the client never writes to a connection already closed, which can fail
+    -- the write instead.
+    atLimit = ReplyThenClose "ERROR Too many open connections\r\n"
     -- Versions as memcached reports them, with Ubuntu's suffix and a
     -- release candidate's; 1.10.0 and 1.6.9 catch comparing them as text.
     oldVersions =
@@ -3798,11 +4334,23 @@ main = hspec $ do
       [MR "VERSION 1.6.12\r\n", MR ("CONFIG cluster 0 " <> nodeListAt ip nodes <> "END\r\n")]
     -- What the endpoint does once a test's script is done: it reads requests
     -- and never answers. A mock that stopped listening instead would give
-    -- its port back while the refresh thread, which runs until the test
+    -- its port back while the refresh thread, which can run until the test
     -- ends, still connects to it every interval. Another process running
     -- the tests could then get that port for a mock of its own, and the
     -- thread would take that mock's replies.
     noReplies = repeat Noop
+    -- Options whose server constructor records each thread but the caller's
+    -- that calls it, as the refresh thread does when it starts, and an
+    -- action that lists those threads.
+    recordingThreads opts = do
+      me <- myThreadId
+      threads <- newIORef []
+      let recording serverOptions specs = do
+            thread <- myThreadId
+            when (thread /= me) $ atomicModifyIORef' threads (\earlier -> (thread : earlier, ()))
+            Client.optsServerSpecsToServers opts serverOptions specs
+      return (opts { Client.optsServerSpecsToServers = recording }, nub <$> readIORef threads)
+    threadEnded thread = (`elem` [ThreadFinished, ThreadDied]) <$> threadStatus thread
 
 -- | Run an action with a client connected to a fresh mock server, which
 -- reports 'supportedVersion' to each connection's version check.
@@ -3832,7 +4380,8 @@ versionRefused _ _ = False
 
 -- | Use the client, so it stays reachable until this point: otherwise the
 -- pool's finalizers could close its connections while a test is checking that
--- 'Client.quit' closed them.
+-- 'Client.quit' closed them, and an ElastiCache client's refresh thread could
+-- stop before the refreshes a test waits for.
 keepReachable :: Client.Client -> IO ()
 keepReachable = Cluster.getServers >=> mapM_ (readIORef . Server.failed)
 
@@ -3861,6 +4410,23 @@ withTwoServerClient as bs action =
   where
     -- Servers compare equal when they are for the same host and port.
     serversFor specs = toList <$> (Cluster.getServers =<< Client.newClient specs Client.def)
+
+-- | Like 'withTwoServerClient', but the client gives both servers the same
+-- sid, as two servers whose hosts and ports hash alike would have. The router
+-- tells the servers apart by their ports.
+withSameSidClient
+  :: [MockResponse] -> [MockResponse]
+  -> (MockServer -> MockServer -> Client.Client -> IO a) -> IO a
+withSameSidClient as bs action =
+  withMockMemcached supportedVersion as $ \a ->
+  withMockMemcached supportedVersion bs $ \b -> do
+    let sameSid opts specs = map (\s -> s { Server.sid = 0 }) <$> mapM (Server.newServerDefault opts) specs
+        route cluster key =
+          let port = show (mockPort (if "a" `B.isPrefixOf` key then a else b))
+          in find ((== port) . Server.serverPort) <$> Cluster.getServers cluster
+    client <- Client.newClient [mockServerSpec a, mockServerSpec b]
+      Client.def { Client.optsServerSpecsToServers = sameSid, Client.optsGetServerForKey = route }
+    action a b client
 
 -- | Run an action with a client, made with the given options, whose only
 -- server is at a port that is bound but never listened on, so that every
@@ -3911,9 +4477,12 @@ waitFor expected action = do
 -- discovery thread back, when that thread starts and whenever it adds a node,
 -- until the test runs the action it is passed. The test is also passed an
 -- action that lists the specs given to each call of the constructor, oldest
--- first. The thread is killed when the test ends, as nothing else stops it,
--- if it has called the constructor by then, and a test that passed then
--- checks that the thread has ended.
+-- first. The thread is killed when the test ends, if it has called the
+-- constructor by then, and a test that passed then checks that the thread
+-- has ended. 'Client.quit' stops the thread too, and so does a garbage
+-- collection once the client is unreachable, so a test that waits for
+-- refreshes must keep its client reachable until they are done, as with
+-- 'keepReachable'.
 withDiscovery
   :: Client.Options -> (Client.Options -> IO () -> IO [[ServerSpec]] -> IO a) -> IO a
 withDiscovery opts test = do
@@ -4010,10 +4579,14 @@ fillPool s n = do
 -- | Wait until the thread is blocked, as when it waits for the pool. A thread
 -- that ends instead fails the test rather than hanging it.
 waitUntilBlocked :: Async a -> IO ()
-waitUntilBlocked thread = do
-  status <- threadStatus (asyncThreadId thread)
+waitUntilBlocked = waitUntilThreadBlocked . asyncThreadId
+
+-- | 'waitUntilBlocked' for a thread given by its 'ThreadId'.
+waitUntilThreadBlocked :: ThreadId -> IO ()
+waitUntilThreadBlocked thread = do
+  status <- threadStatus thread
   case status of
-    ThreadRunning -> threadDelay 1000 >> waitUntilBlocked thread
+    ThreadRunning -> threadDelay 1000 >> waitUntilThreadBlocked thread
     ThreadBlocked _ -> return ()
     _ -> expectationFailure "the thread ended without blocking"
 
@@ -4071,10 +4644,10 @@ keyGen = B.pack <$> do
   vectorOf len (frequency [(8, choose (0x21, 0x7e)), (1, arbitrary)])
 
 -- | Non-empty credentials of arbitrary bytes, biased towards ones a URI
--- must escape, without the bytes 'validateCredentials' rejects (space, tab,
--- CR, LF, NUL) or any in @extra@.
+-- must escape, without the bytes 'validateCredentials' rejects (space, CR,
+-- LF, NUL) or any in @extra@.
 credentialGen :: String -> Gen B.ByteString
-credentialGen extra = C.pack <$> listOf1 (byte `suchThat` (`notElem` (" \t\r\n\0" <> extra)))
+credentialGen extra = C.pack <$> listOf1 (byte `suchThat` (`notElem` (" \r\n\0" <> extra)))
   where
     byte = frequency [(4, choose ('\0', '\xff')), (1, elements ":@%/?#[]")]
 

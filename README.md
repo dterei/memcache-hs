@@ -81,8 +81,17 @@ main = do
 
 Keys and values are strict `ByteString`s. Misses are returned as `Nothing`,
 while unexpected failures are thrown as a `MemcacheError` or a network
-`IOException`. Operations that take a CAS `Version` skip the check when it is
-`0`. `increment` and `decrement` create a missing key with the given initial
+`IOException`. ElastiCache's `newClient` (see
+[Amazon ElastiCache](#amazon-elasticache)) also throws a `StringException`,
+from `UnliftIO.Exception`, when discovery fails on the configuration
+endpoint's reply, such as an error reply or a configuration it can't use.
+Settings the client can't use throw an `ErrorCall` instead: server options
+that resource-pool rejects, such as `soNumResources` smaller than
+`soNumStripes` with resource-pool 0.4 or later, when the client is created,
+and a [Unix socket](#unix-sockets) path too long for the system, when an
+operation connects to it.
+Operations that take a CAS `Version` skip the check when it is `0`.
+`increment` and `decrement` create a missing key with the given initial
 value, unless the expiration is `maxBound`. The
 [`Database.Memcache.Client`](https://hackage.haskell.org/package/memcache/docs/Database-Memcache-Client.html)
 documentation covers every operation, along with the timeouts, retries and
@@ -94,15 +103,15 @@ requests. A client created for each request opens a new connection to every
 server it uses (and authenticates, if credentials are set) every time.
 `M.withClient` closes a client's connections when an action ends, so use it
 around your whole program, a worker or a test, not around single requests.
-Each server's pool holds one connection by default (with resource-pool 0.3,
-one for each capability), so concurrent requests to the same server wait for
-each other; see [Architecture Notes](#architecture-notes) to allow more. The
-wait counts towards each attempt's `optsServerTimeout`. An attempt that runs
-out of time while still waiting is retried like any failed attempt, but if it
-was the last attempt, the operation fails with `Timeout` and the server isn't
-marked dead. An attempt that runs out of time afterwards, while opening,
-authenticating or using its connection, counts as a server failure, however
-long it waited first.
+Each server's pool holds one connection by default, so concurrent requests to
+the same server wait for each other; see
+[Architecture Notes](#architecture-notes) to allow more. The wait counts
+towards each attempt's `optsServerTimeout`. An attempt that runs out of time
+while still waiting is retried like any failed attempt, but if it was the last
+attempt, the operation fails with `Timeout` and the server isn't marked dead.
+An attempt that runs out of time afterwards, while opening, authenticating or
+using its connection, counts as a server failure, however long it waited
+first.
 
 A failed operation is retried, except that a request that mustn't be sent
 twice (`increment`, `decrement`, `append`, `prepend`, `add`, `delete`, and
@@ -118,6 +127,15 @@ count against the server. memcached's proxy sends a `SERVER_ERROR` when a
 backend fails, so behind it, a request for a key on a failed backend marks the
 whole proxy dead: at once if the request mustn't be sent twice, and otherwise
 once its retries get the same reply.
+
+memcached at its connection limit (`-c`, 1024 by default) answers a new
+connection with `ERROR Too many open connections` and closes it. That is a
+failure too, as a refused connection is. Nothing has been sent yet, so the
+operation is retried, even one that mustn't be sent twice. Once every attempt
+has got that reply, it fails with `ServerError` and the server is marked dead,
+so in a cluster its keys go to other servers until `optsDeadRetryDelay` has
+passed. Other `ERROR` replies, which memcached sends for a command it doesn't
+know, fail at once with `UnknownOp`.
 
 ### Servers and authentication
 
@@ -142,6 +160,10 @@ import Database.Memcache.Types (parseServerSpec)
   spec <- either fail pure (parseServerSpec "memcached://user:secret@cache1.internal:11211")
   mc <- M.newClient [spec] M.def
 ```
+
+The `//` is required. Without it, as in `memcached:cache.example:11211` or
+`memcached:/run/memcached.sock`, a URI has no host, port or credentials, so
+`parseServerSpec` returns an error rather than the default server.
 
 The server must be started with `-Y <authfile>`, where the auth file holds one
 `username:password` line per user. This library connects without TLS, so
@@ -192,6 +214,10 @@ import qualified Database.Memcache.ElastiCacheClient as EC
     EC.parseConfigurationEndpoint "memcached://mycluster.abc123.cfg.use1.cache.amazonaws.com:11211"
   mc <- EC.newClient M.def (60 * 1000000) endpoint
 ```
+
+`M.quit` stops the thread, so that no refresh replaces the servers once their
+connections are closed. The thread also stops once the client has been garbage
+collected.
 
 Discovery connects to the configuration endpoint like any other server, so it
 fails for a cluster running a memcached older than 1.6.10.
@@ -263,15 +289,27 @@ We're relying on `Data.Pool` for thread safety right now. Each server has its
 own pool, and grabbing a connection from it (`Server.withSocket`) blocks other
 requests using that connection until the operation completes. `getMany`,
 `setMany` and `deleteMany` are the exception: they pipeline Meta Text requests
-to each server in batches, each batch over one pooled connection.
+to each server in batches of up to 256, each batch over one pooled connection.
+Each reply in a batch has its own `optsServerTimeout`, as the single requests
+the batch stands for would: the first reply's also covers waiting for a
+connection and sending the batch, and each later reply's starts once the reply
+before it has been read. So a server that sends each reply just in time can
+hold a batch of n requests for about n + 1 timeouts per attempt. Meanwhile the
+batch keeps its connection, so with the default pool of one connection (see
+below), other requests to that server wait for it, and those that run out of
+time waiting throw `Timeout` without marking the server down.
 
-By default each server's pool holds a single connection (`soNumResources = 1`;
-with resource-pool 0.3, one for each capability), so concurrent operations
-against the same server wait for each other. Raising `soNumResources` in the
-`ServerOptions` set through `optsServerOptions` allows concurrent operations
-without requiring a separate pool implementation.
+By default each server's pool holds a single connection
+(`soNumResources = 1`), so concurrent operations against the same server wait
+for each other. Raising `soNumResources` in the `ServerOptions` set through
+`optsServerOptions` allows concurrent operations without requiring a separate
+pool implementation.
 
 Either way, a pool is fine for now.
+
+The package's bounds leave out resource-pool 0.3, whose pools have a stripe
+for each capability, whatever `soNumStripes` is: a thread could then wait for
+a connection while other stripes had room, or for one it held itself.
 
 ## Other clients
 

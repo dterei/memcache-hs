@@ -65,6 +65,11 @@ except when the number of live servers changes how many points each server
 gets (from 26 servers to 25, say): libmemcached rebuilds the ring from the
 live servers, while we keep every server's points.
 
+A server marked failed still gets the requests of 'serverOpExpecting', which
+runs a request against the server it is given. @flush@ uses it to send
+@flush_all@ to every server, so that a server marked failed doesn't serve
+values from before the flush once it is used again.
+
 = Upgrading from 0.4
 
 Versions before 0.5 compared a @hashable@ hash of the key with hashes of the
@@ -136,13 +141,15 @@ module Database.Memcache.Cluster (
 
         -- * Operations
         Retries, keyedOp, keyedOpExpecting, keyedOpExpectingOnce, keyedBatchOp,
-        anyOp, anyOpExpecting, allOp, allOpExpecting, allOp'
+        anyOp, anyOpExpecting, allOp, allOpExpecting, allOp', serverOpExpecting
     ) where
 
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Ketama as Ketama
 import           Database.Memcache.Server
+import           Database.Memcache.Timeout (timeoutRestartable)
 import           Database.Memcache.Types
+import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (slotTaken))
 
 import           Control.Concurrent       (threadDelay)
@@ -186,10 +193,14 @@ data Options = Options {
         -- A @SERVER_ERROR@ reply whose text names no status, such as
         -- memcached's proxy sends when a backend fails, is a failed attempt,
         -- as a timeout or a network error is: it closes the server's idle
-        -- connections, and counts towards marking the server down. Other
-        -- error replies are answers, thrown at once without counting against
-        -- the server: @ERROR@, @CLIENT_ERROR@, and a @SERVER_ERROR@ whose text
-        -- names a status, such as running out of memory.
+        -- connections, and counts towards marking the server down. So is the
+        -- @ERROR Too many open connections@ that memcached sends to a new
+        -- connection, and then closes it, when it is at its connection limit
+        -- (@-c@); the client reads it while authenticating or checking the
+        -- server's version. Other error replies are answers, thrown at once
+        -- without counting against the server: any other @ERROR@,
+        -- @CLIENT_ERROR@, and a @SERVER_ERROR@ whose text names a status,
+        -- such as running out of memory.
         --
         -- A request that mustn't be sent twice is retried only after a
         -- failure before any of it was sent: while waiting for a free
@@ -229,18 +240,32 @@ data Options = Options {
         -- Default is 200ms.
         optsFailRetryDelay       :: Milli,
         -- | How long to wait after a server has been marked down, before
-        -- trying to use it again.
+        -- trying to use it again. @flush@ doesn't wait: it is sent to every
+        -- server, marked down or not (see 'serverOpExpecting').
         --
         -- Default is 1500ms.
         optsDeadRetryDelay       :: Milli,
         -- | How long each attempt at an operation may take before it is
-        -- considered failed. @getMany@, @setMany@ and @deleteMany@ make their
-        -- attempts for each batch, and @stats@ and @flush@ for each server in
-        -- turn. The time counts from the start of the attempt: it covers
-        -- waiting for a free connection in the server's pool, opening a new
-        -- connection if one is needed (connecting, authenticating when there
-        -- are credentials, and asking the server for its version), sending
-        -- the request and reading the reply.
+        -- considered failed. @stats@ and @flush@ make their attempts for each
+        -- server in turn. The time counts from the start of the attempt: it
+        -- covers waiting for a free connection in the server's pool, opening
+        -- a new connection if one is needed (connecting, authenticating when
+        -- there are credentials, and asking the server for its version),
+        -- sending the request and reading the reply.
+        --
+        -- @getMany@, @setMany@ and @deleteMany@ make their attempts for each
+        -- batch of up to 256 requests to a server, and give each reply this
+        -- time, as the single requests the batch stands for would have. The
+        -- first reply's time counts from the start of the attempt, as above,
+        -- so it also covers sending the whole batch; each later reply's
+        -- counts from when the reply before it was read. So a server that
+        -- sends each reply just in time can hold a batch of /n/ requests for
+        -- about /n/ + 1 times this per attempt, as /n/ single requests would.
+        -- The batch keeps its connection all the while. Other requests to the
+        -- server then wait for a free one if its pool has no other (it holds
+        -- one by default; see 'soNumResources'), and those that run out of
+        -- time waiting throw v'Timeout' without marking the server down, as
+        -- below.
         --
         -- An attempt that runs out of time while it is still waiting for a
         -- free connection never reached the server. It is retried like any
@@ -298,24 +323,6 @@ defaultOptions = Options {
 instance Default Options where
   def = defaultOptions
 
--- | Memcached cluster.
-data Cluster = Cluster {
-        -- | Either servers that discovery replaces, or a fixed set of servers
-        -- and their ketama ring, built on first use.
-        cServers         :: Either (MVar (V.Vector Server)) (V.Vector Server, Ketama.Ring),
-        -- | For servers in an 'MVar': the ketama ring last built and the
-        -- servers it was built for.
-        cRingCache       :: IORef (V.Vector Server, Ketama.Ring),
-
-        -- See @Options@ for description of these values.
-
-        cRetries         :: {-# UNPACK #-} !Int,
-        cFailDelay       :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cDeadDelay       :: !NominalDiffTime,
-        cTimeout         :: {-# UNPACK #-} !Int, -- ^ microseconds
-        cGetServerForKey :: Cluster -> Key -> IO (Maybe Server)
-    }
-
 -- | Get the currently configured servers.
 getServers :: Cluster -> IO (V.Vector Server)
 getServers = either readMVar (pure . fst) . cServers
@@ -328,8 +335,13 @@ getServers = either readMVar (pure . fst) . cServers
 -- Every cluster made by 'setServers' shares that cache with the one it was
 -- made from, so alternating between two clusters with different hosts in
 -- their 'MVar's rebuilds the ring on each switch.
+--
+-- A client made by ElastiCache discovery has a thread that replaces its
+-- servers, which @quit@ stops. That thread doesn't replace the servers given
+-- here, so @quit@ on a cluster made from such a client by 'setServers' leaves
+-- the thread running.
 setServers :: Cluster -> Either (MVar (V.Vector Server)) (V.Vector Server) -> Cluster
-setServers c servers = c { cServers = fmap withRing servers }
+setServers c servers = c { cServers = fmap withRing servers, cStopRefresh = pure () }
 
 -- | Establish a new connection to a group of Memcached servers.
 newCluster :: [ServerSpec] -> Options -> IO Cluster
@@ -346,7 +358,8 @@ newCluster hosts Options{..} = do
             cFailDelay = toMicroseconds optsFailRetryDelay,
             cDeadDelay = fromRational $ toRational optsDeadRetryDelay / 1000,
             cTimeout   = toMicroseconds optsServerTimeout,
-            cGetServerForKey = optsGetServerForKey
+            cGetServerForKey = optsGetServerForKey,
+            cStopRefresh = pure ()
         }
 
 -- | Convert a duration in milliseconds to the microseconds that 'threadDelay'
@@ -499,7 +512,7 @@ data Resend
 serverOp :: Cluster -> Server -> Resend -> (Response -> IO ()) -> ByteString -> IO Response
 {-# INLINE serverOp #-}
 serverOp c s resend check req = handle (\(OutOfStep err) -> throwIO err) $
-  retryOp c s $ \sent s' -> withSocket s' $ \connection -> do
+  retryOp c s PerAttempt $ \sent s' _ -> withSocket s' $ \connection -> do
     when (resend == SendOnce) $ do
       checkIdle connection
       writeIORef sent True
@@ -540,9 +553,10 @@ instance Exception OutOfStep
 -- 'ServerError', or an 'OpError' when their text names a status, such as
 -- 'ErrValueTooLarge'. Each is an answer, thrown at once, except 'ServerError':
 -- a @SERVER_ERROR@ whose text names no status is a server failure, as a
--- timeout is. Any other reply is returned, and the connection goes back to
--- the pool, so a reply the request cannot get leaves it out of step;
--- 'keyedOpExpecting' rejects such a reply.
+-- timeout is. So is memcached's @ERROR Too many open connections@, which
+-- throws 'ServerError' too (see 'optsServerRetries'). Any other reply is
+-- returned, and the connection goes back to the pool, so a reply the request
+-- cannot get leaves it out of step; 'keyedOpExpecting' rejects such a reply.
 --
 -- After a failure the request is sent again, even if the server may have
 -- carried it out (see 'optsServerRetries'), so use it only for requests that
@@ -616,6 +630,15 @@ keyedOpWith c resend check k makeReq = do
 -- server may have carried out some of its requests, so use it only for
 -- requests that can be repeated.
 --
+-- A batch holds up to 256 requests, and closes early once its requests reach
+-- 1 MiB. Each reply has its own 'optsServerTimeout', as the single requests
+-- the batch stands for would: the first reply's counts from the start of the
+-- attempt, so it also covers waiting for a connection, opening one and
+-- sending the batch, and each later reply's counts from when the reply before
+-- it was read. So a server that sends each reply just in time can hold a
+-- batch of /n/ requests for about /n/ + 1 timeouts per attempt, the reply
+-- that ends the batch included, as /n/ single requests would.
+--
 -- A miss reply (@EN@) with no opaque is skipped, as there is nothing to
 -- return for it. memcached sends one when a read from extstore misses (for
 -- quiet gets too, from 1.6.40) and, before 1.6.18, for any get miss that is
@@ -654,9 +677,12 @@ keyedBatchOp c requests = do
     -- Write the whole batch in one go, then read it back. Batches are bounded
     -- so the server's replies cannot fill the socket buffers while we are
     -- still writing, which would deadlock both ends until the op times out.
-    runBatch server items = retryOp c server $ \_ server' -> withSocket server' $ \connection -> do
-      sendRaw connection (B.concat (map request items ++ [noOpRequest]))
-      recvUntilMN connection items []
+    -- Each reply has a timeout of its own, which recvUntilMN starts once it
+    -- has read the reply before.
+    runBatch server items = retryOp c server PerReply $ \_ server' restartTimeout ->
+      withSocket server' $ \connection -> do
+        sendRaw connection (B.concat (map request items ++ [noOpRequest]))
+        recvUntilMN restartTimeout connection items []
 
     -- memcached answers in order, so each reply must carry the opaque of a
     -- request after the one the previous reply answered; the requests in
@@ -672,14 +698,14 @@ keyedBatchOp c requests = do
     -- can't be matched instead: memcached echoes a key raw or as base64
     -- according to how its item was stored, not how the request sent it, and
     -- a raw key can contain a newline.
-    recvUntilMN connection pending acc = do
-      response <- recvResponse connection
+    recvUntilMN restartTimeout connection pending acc = do
+      response <- recvResponse connection <* restartTimeout
       void (responseStatus response)
       case (responseCode response, find (B.isPrefixOf "O") (responseTokens response)) of
         ("MN", _) -> return (reverse acc)
-        ("EN", Nothing) | _ : rest <- pending -> recvUntilMN connection rest acc
+        ("EN", Nothing) | _ : rest <- pending -> recvUntilMN restartTimeout connection rest acc
         (_, opaque) -> case dropWhile (\(_, opaque', _) -> Just opaque' /= opaque) pending of
-          (key, _, _) : rest -> recvUntilMN connection rest ((key, response) : acc)
+          (key, _, _) : rest -> recvUntilMN restartTimeout connection rest ((key, response) : acc)
           [] -> throwIO $ ProtocolError UnexpectedResponse
             { protocolError = "Expected a reply to a request in the batch, got: "
                 <> show (C.unwords (responseCode response : responseTokens response)) }
@@ -688,10 +714,12 @@ keyedBatchOp c requests = do
 
     batchSize = 256 :: Int
 
-    -- Each batch must be sent and answered within the server timeout, so a
-    -- batch also closes once its requests reach 1 MiB, memcached's default
-    -- item size limit. A batch is then no larger than a single large store;
-    -- a request over the limit goes in a batch of its own.
+    -- The whole batch must be sent within the timeout of its first reply, so
+    -- a batch also closes once its requests reach 1 MiB, memcached's default
+    -- item size limit. Sending a batch then takes no longer than sending a
+    -- single large store; a request over the limit goes in a batch of its
+    -- own. The limit counts the requests only: the values that come back in
+    -- the replies have a timeout each, as a single get's does.
     batchBytes = 1048576 :: Int
 
     batches [] = []
@@ -730,26 +758,42 @@ anyOpWith c check req = do
         Nothing     -> throwIO $ ClientError NoServersReady
         Just (s, _) -> serverOp c s Resend check req
 
--- | Run a Memcached operation against all servers in the cluster, handling any
--- failures that occur, retrying the specified number of times. As with
--- 'keyedOp', of the replies it can read, only an error reply throws;
--- 'allOpExpecting' also rejects a reply the request cannot get. Also as with
--- 'keyedOp', the request is sent again after a failure, so it must be one
--- that can be repeated.
+-- | Run a Memcached operation against every server not marked failed, in
+-- turn, handling any failures that occur, retrying the specified number of
+-- times. A server that fails ends the operation, and the servers after it are
+-- not sent the request. As with 'keyedOp', of the replies it can read, only
+-- an error reply throws; 'allOpExpecting' also rejects a reply the request
+-- cannot get. Also as with 'keyedOp', the request is sent again after a
+-- failure, so it must be one that can be repeated.
 allOp :: Cluster -> ByteString -> IO [(Server, Response)]
 {-# INLINE allOp #-}
 allOp c req = forAliveServers c $ \s -> serverOp c s Resend rejectProtocolError req
 
 -- | Like 'allOp', but rejects a reply whose code is none of the given ones,
 -- as 'keyedOpExpecting' does. The servers after one whose reply is rejected
--- are not sent the request, as with a server that fails.
+-- are not sent the request, as with a server that fails. To send a request
+-- to every server, including servers marked failed, and carry on past a
+-- failure, run 'serverOpExpecting' for each server from 'getServers'.
 allOpExpecting :: Cluster -> String -> [ByteString] -> ByteString -> IO [(Server, Response)]
 {-# INLINE allOpExpecting #-}
 allOpExpecting c operation codes req =
     forAliveServers c $ \s -> serverOp c s Resend (expectReply operation codes) req
 
--- | Run a Memcached operation against all servers in the cluster, handling any
--- failures that occur, retrying the specified number of times. Similar to
+-- | Run a request against the given server, such as one from 'getServers',
+-- whether or not it is marked failed, rejecting a reply whose code is none
+-- of the given ones, as 'keyedOpExpecting' does. As with 'keyedOp', the
+-- request is sent again after a failure, so it must be one that can be
+-- repeated. If every attempt fails, the server is marked failed, as by any
+-- operation, and a server already marked failed is marked again from then. A
+-- server marked failed that answers stays marked: the other operations skip
+-- it until 'optsDeadRetryDelay' has passed since it was marked. @flush@ uses
+-- this to send @flush_all@ to every server.
+serverOpExpecting :: Cluster -> String -> [ByteString] -> Server -> ByteString -> IO Response
+{-# INLINE serverOpExpecting #-}
+serverOpExpecting c operation codes s = serverOp c s Resend (expectReply operation codes)
+
+-- | Run a Memcached operation against every server not marked failed, handling
+-- any failures that occur, retrying the specified number of times. Similar to
 -- 'anyOp' but allows more flexible interaction with the 'Server' than a single
 -- request and response. The operation must make its requests with
 -- 'withSocket' on the 'Server' it is given, not on another value for the same
@@ -765,7 +809,7 @@ allOpExpecting c operation codes req =
 -- be ones that can be repeated.
 allOp' :: Cluster -> (Server -> IO a) -> IO [(Server, a)]
 {-# INLINE allOp' #-}
-allOp' c op = forAliveServers c $ \s -> retryOp c s (const op)
+allOp' c op = forAliveServers c $ \s -> retryOp c s PerAttempt (\_ s' _ -> op s')
 
 -- | Run an action against every server not marked as failed, pairing each
 -- result with its server. Throws 'NoServersReady' if there are none.
@@ -779,23 +823,35 @@ forAliveServers c f = do
             res <- V.mapM f servers'
             return $ V.toList $ V.zip servers' res
 
+-- | How an attempt's time is limited (see 'optsServerTimeout').
+data Timing
+  -- | The attempt has one timeout.
+  = PerAttempt
+  -- | Each reply has its own: the first counts from the start of the
+  -- attempt, and the attempt starts each later one once it has read the
+  -- reply before, with the action it is given.
+  | PerReply
+
 -- | Run an IO operation, retrying it up to the allowed number of retries if an
 -- exception is thrown, and marking the server as dead if every attempt fails.
--- Each attempt is given the server with a new @slotTaken@, which 'withSocket'
--- sets once it holds a slot in the server's pool. An attempt that runs out of
--- time before that never reached the server. It is retried like any failure,
--- but if it is the last attempt, it throws v'Timeout' without marking the
--- server dead: the last attempt alone decides, whatever the earlier ones did.
--- Every other failure but a client fault first closes the server's idle
--- connections, before the operation is retried or the server marked dead.
+-- Each attempt's time is limited as the @Timing@ says, and the attempt is
+-- given an action that starts the next reply's timeout, which does nothing
+-- for @PerAttempt@. Each attempt is given the server with a new @slotTaken@,
+-- which 'withSocket' sets once it holds a slot in the server's pool. An
+-- attempt that runs out of time before that never reached the server. It is
+-- retried like any failure, but if it is the last attempt, it throws
+-- v'Timeout' without marking the server dead: the last attempt alone decides,
+-- whatever the earlier ones did. Every other failure but a client fault first
+-- closes the server's idle connections, before the operation is retried or
+-- the server marked dead.
 --
 -- Each attempt is also given an 'IORef' that it sets just before it sends a
 -- request that mustn't be sent twice. A failure after that isn't retried,
 -- whatever retries are left: it marks the server dead, as the last attempt's
 -- failure does, and is rethrown.
-retryOp :: forall a. Cluster -> Server -> (IORef Bool -> Server -> IO a) -> IO a
+retryOp :: forall a. Cluster -> Server -> Timing -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
 {-# INLINE retryOp #-}
-retryOp Cluster{..} s op = go cRetries
+retryOp Cluster{..} s timing op = go cRetries
   where
     -- An attempt's exception is handled once 'try' has returned it, rather
     -- than in a handler. A handler runs with asynchronous exceptions masked,
@@ -809,11 +865,15 @@ retryOp Cluster{..} s op = go cRetries
         sent <- newIORef False
         try (attempt sent) >>= either (handleErrs n sent) return
 
-    -- One attempt at the operation, with its own timeout and @slotTaken@.
+    -- One attempt at the operation, with its own timeout or timeouts and
+    -- @slotTaken@.
     attempt :: IORef Bool -> IO a
     attempt sent = do
         taken <- newIORef False
-        mr <- timeout cTimeout (op sent s { slotTaken = Just taken })
+        let run = op sent s { slotTaken = Just taken }
+        mr <- case timing of
+            PerAttempt -> timeout cTimeout (run (return ()))
+            PerReply   -> timeoutRestartable cTimeout run
         case mr of
             Just r  -> return r
             Nothing -> do
@@ -865,8 +925,10 @@ instance Exception WaitedForSlot
 -- server failure: retrying it will fail identically and must not count towards
 -- marking the server dead. That includes the 'UnknownOp' a new connection
 -- throws when it refuses the server's version: a retry would find the same
--- version. Nor is a reply out of step retried or counted: the server has the
--- request, and may have carried it out.
+-- version. memcached's @ERROR Too many open connections@ is no answer, though:
+-- it throws 'ServerError', as the server may take a connection later. Nor is
+-- a reply out of step retried or counted: the server has the request, and may
+-- have carried it out.
 clientFault :: SomeException -> Bool
 clientFault err = case fromException err of
     Just (ProtocolError BadCommand{}) -> True
