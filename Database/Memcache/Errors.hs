@@ -25,7 +25,15 @@ import           Database.Memcache.Util (withDetail)
 
 import           UnliftIO.Exception
 
--- | All exceptions that a Memcached client may throw.
+-- | The exceptions that a Memcached client throws, other than an
+-- 'IOException' from the network and those below. ElastiCache's
+-- 'Database.Memcache.ElastiCacheClient.newClient' throws a @StringException@
+-- when discovery fails on the configuration endpoint's reply. Settings the
+-- client can't use throw an @ErrorCall@: server options that resource-pool
+-- rejects, such as 'Database.Memcache.Server.soNumResources' smaller than
+-- 'Database.Memcache.Server.soNumStripes' with resource-pool 0.4 or later,
+-- when a client is created, and a Unix socket path too long for the system,
+-- when an operation connects to it.
 --
 -- 'displayException' gives a one-line message for logs and users, such as
 -- @memcached operation failed: key not found@. Any detail, such as text the
