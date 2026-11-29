@@ -33,7 +33,15 @@ binary and UDP protocols on the server.
 
 Expected return values (like misses) are returned as part of the return type,
 while unexpected errors are thrown as exceptions. Exceptions are either of type
-'MemcacheError' or an 'IO' exception thrown by the network.
+'MemcacheError' or an 'IO' exception thrown by the network, except when
+ElastiCache discovery fails on the configuration endpoint's reply, such as an
+error reply or a configuration it can't use:
+"Database.Memcache.ElastiCacheClient"'s @newClient@ then throws a
+@StringException@ from "UnliftIO.Exception", and its documentation lists the
+cases. Settings the client can't use throw an @ErrorCall@ instead: server
+options that resource-pool rejects, such as 'soNumResources' smaller than
+'soNumStripes' with resource-pool 0.4 or later, when a client is created, and
+a Unix socket path too long for the system, when an operation connects to it.
 
 We support the following logic for handling failure in operations:
 
