@@ -2683,8 +2683,14 @@ main = hspec $ do
         client <- Client.newClient [mockServerSpec a] fastFailover
         Client.get client "key" `shouldThrow` isUnexpectedEOF
         Client.get client "key" `shouldThrow` (== ClientError NoServersReady)
-        Client.flush client Nothing `shouldThrow` (== ClientError NoServersReady)
         Client.version client `shouldThrow` (== ClientError NoServersReady)
+
+    -- flush goes to servers marked dead too, so it throws NoServersReady only
+    -- when there are no servers at all.
+    it "throws NoServersReady from flush when there are no servers" $ do
+      client <- Client.newClient [] Client.def
+      Client.flush (Cluster.setServers client (Right mempty)) Nothing
+        `shouldThrow` (== ClientError NoServersReady)
 
     it "flushes every server" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
@@ -2694,11 +2700,78 @@ main = hspec $ do
         mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
         mockRequests b `shouldReturn` ["version\r\n", "flush_all\r\n"]
 
-    it "stops flushing at a server whose reply is rejected" $
+    -- Skipped, a server marked dead would keep its values, and serve them once
+    -- it is used again. Answering the flush doesn't clear its mark.
+    it "flushes a server marked dead, which stays marked dead" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] Client.def
+        [dead, _] <- toList <$> Cluster.getServers client
+        -- A failure time in the future keeps the server marked dead.
+        writeIORef (Server.failed dead) 1e10
+        Client.flush client Nothing
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        readIORef (Server.failed dead) `shouldReturn` 1e10
+
+    -- A server marked dead gets the usual retries, and if they all fail, it
+    -- is marked dead again from the new failure: neither 0 nor its old mark.
+    it "retries flushing a server marked dead, and marks it again if it fails" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [CloseConnection, CloseConnection] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b] fastFailover
+        [_, dead] <- toList <$> Cluster.getServers client
+        writeIORef (Server.failed dead) 1e10
+        Client.flush client Nothing `shouldThrow` isUnexpectedEOF
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` concat (replicate 2 ["version\r\n", "flush_all\r\n"])
+        readIORef (Server.failed dead) >>= (`shouldSatisfy` (\t -> t /= 0 && t < 1e10))
+
+    -- b drops both of its connections, so both its attempts fail, and it is
+    -- marked dead. c is flushed all the same, and only then is b's failure
+    -- thrown.
+    it "flushes the servers after one that fails, then throws its failure" $
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
+      withMockMemcached supportedVersion [CloseConnection, CloseConnection] $ \b ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \c -> do
+        client <- Client.newClient (map mockServerSpec [a, b, c]) fastFailover
+        Client.flush client Nothing `shouldThrow` isUnexpectedEOF
+        mockRequests a `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        mockRequests b `shouldReturn` concat (replicate 2 ["version\r\n", "flush_all\r\n"])
+        mockRequests c `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        servers <- toList <$> Cluster.getServers client
+        map (/= 0) <$> mapM (readIORef . Server.failed) servers `shouldReturn` [False, True, False]
+
+    -- a's reply is rejected, and c's is an error reply. b and c are flushed
+    -- all the same, and a's failure, the first, is thrown.
+    it "throws the first server's failure once every server has been tried" $
+      withMockMemcached supportedVersion [MR "HD\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
+      withMockMemcached supportedVersion [MR "CLIENT_ERROR bad command line format\r\n"] $ \c -> do
+        client <- Client.newClient (map mockServerSpec [a, b, c]) Client.def
+        Client.flush client Nothing
+          `shouldThrow` (== ProtocolError (UnexpectedResponse "Expected FLUSH, got: \"HD\""))
+        forM_ [a, b, c] $ \server -> mockRequests server `shouldReturn` ["version\r\n", "flush_all\r\n"]
+
+    -- A cancel isn't kept like a server's failure: it ends the flush at once,
+    -- while the flush waits for a's reply, so b is never sent anything.
+    it "stops flushing at once when cancelled" $
+      withMockMemcached supportedVersion [DelayMS 5000 (MR "OK\r\n")] $ \a ->
+      withMockMemcached supportedVersion [MR "OK\r\n"] $ \b -> do
+        client <- Client.newClient [mockServerSpec a, mockServerSpec b]
+          Client.def { Client.optsServerTimeout = 10000 }
+        flushing <- async $ Client.flush client Nothing
+        waitForRequests a 2 `shouldReturn` ["version\r\n", "flush_all\r\n"]
+        cancel flushing
+        mockRequests b `shouldReturn` []
+
+    -- flush used allOpExpecting, which still stops at a server whose reply
+    -- it rejects.
+    it "stops allOpExpecting at a server whose reply is rejected" $
       withMockMemcached supportedVersion [MR "HD\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "HD\r\n"] $ \b -> do
         client <- Client.newClient [mockServerSpec a, mockServerSpec b] Client.def
-        Client.flush client Nothing
+        Cluster.allOpExpecting client "FLUSH" ["OK"] (flushRequest Nothing)
           `shouldThrow` (== ProtocolError (UnexpectedResponse "Expected FLUSH, got: \"HD\""))
         requests <- (++) <$> mockRequests a <*> mockRequests b
         requests `shouldBe` ["version\r\n", "flush_all\r\n"]

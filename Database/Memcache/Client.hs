@@ -85,7 +85,10 @@ We support the following logic for handling failure in operations:
                 configurable period of time has passed, we consider the server
                 alive again and try to use it. This can lead to consistency
                 issues (stale data), but is usually fine for caching purposes
-                and is the common approach in Memcached clients.
+                and is the common approach in Memcached clients. 'flush' is
+                the exception: it goes to every server, including those marked
+                dead, so that none serves values from before the flush once it
+                is used again.
 
 Some of this behavior can be configured through the 'Options' data type. We
 also have the following concepts exposed by Memcached:
@@ -207,7 +210,7 @@ import qualified Data.ByteString.Char8     as C (split, unwords)
 import           Data.Default
 import           Data.Maybe                (fromMaybe, listToMaybe)
 import           Data.Word
-import           UnliftIO.Exception        (Exception, bracket, handle, throwIO)
+import           UnliftIO.Exception        (Exception, SomeException, bracket, handle, throwIO, try)
 
 -- | A Memcached cluster client.
 type Client = Cluster
@@ -549,9 +552,7 @@ deleteMany c keys = do
 
 -- | Remove (delete) all currently stored key-value pairs from the cluster. The
 -- expiration value can be used to cause this flush to occur in the future
--- rather than immediately. The servers are flushed in turn, and one that
--- fails, or gives a reply other than @OK@, throws and leaves the servers
--- after it unflushed.
+-- rather than immediately.
 --
 -- As with an 'Expiration', a time of up to 30 days (@2592000@) is a number of
 -- seconds from now, and a larger one a Unix time, up to @2147483647@
@@ -562,12 +563,36 @@ deleteMany c keys = do
 -- system, but on a 64-bit one read such a time as negative, and flush at
 -- once, as with 'Nothing'. memcached flushes nothing, though, for a Unix time
 -- from before it started.
+--
+-- @flush_all@ is sent to every server in turn, including servers marked dead,
+-- which would otherwise keep their values and serve them once they are used
+-- again. As for any operation, each server's request is retried after a
+-- failure, and a server whose attempts all fail is marked dead, or, if it was
+-- marked already, marked again from then. A server marked dead that answers
+-- stays marked until 'optsDeadRetryDelay' has passed since it was marked. So
+-- a server that is down delays every flush, even while it is marked dead: by
+-- 'optsFailRetryDelay' before each retry, and by 'optsServerTimeout' for each
+-- attempt it doesn't answer.
+--
+-- A server that fails, or gives a reply other than @OK@, doesn't stop the
+-- servers after it from being flushed. Once every server has been tried, the
+-- first such failure is thrown, and every server that didn't fail has been
+-- flushed. 'NoServersReady' is thrown only when the client has no servers.
 flush :: Client -> Maybe Expiration -> IO ()
 flush c e = do
-  results <- allOpExpecting c "FLUSH" ["OK"] (flushRequest e)
-  forM_ results $ \(_, response) -> do
-    status <- responseStatus response
-    when (status /= NoError) $ failResponse response "FLUSH"
+  servers <- getServers c
+  when (null servers) $ throwIO (ClientError NoServersReady)
+  outcomes <- mapM flushServer servers
+  mapM_ (either throwIO return) outcomes
+  where
+    -- A server's failure is kept until every server has been tried. 'try'
+    -- lets asynchronous exceptions through, so the caller can still
+    -- interrupt the flush.
+    flushServer :: Server -> IO (Either SomeException ())
+    flushServer s = try $ do
+      response <- serverOpExpecting c "FLUSH" ["OK"] s (flushRequest e)
+      status <- responseStatus response
+      when (status /= NoError) $ failResponse response "FLUSH"
 
 -- | Return statistics on the stored key-value pairs at every available server
 -- in the cluster. The optional key can be used to select a different set of
