@@ -2775,12 +2775,12 @@ main = hspec $ do
   describe "credentials in output" $ do
     it "shows credentials without the password" $ do
       let auth = Auth.Auth "user" "secret"
-      show auth `shouldBe` "Auth {username = \"user\", password = <redacted>}"
-      showsPrec 11 auth "" `shouldBe` "(Auth {username = \"user\", password = <redacted>})"
+      show auth `shouldBe` "Auth \"user\" <redacted>"
+      showsPrec 11 auth "" `shouldBe` "(Auth \"user\" <redacted>)"
       showsPrec 11 Auth.NoAuth "" `shouldBe` "NoAuth"
       show (Just (ServerSpec "cache.example" "1234" auth)) `shouldBe`
         "Just (ServerSpec {ssHost = \"cache.example\", ssPort = \"1234\", \
-        \ssAuth = Auth {username = \"user\", password = <redacted>}})"
+        \ssAuth = Auth \"user\" <redacted>})"
 
     prop "never shows the password" $
       forAll ((,) <$> keyGen <*> keyGen) $ \(user, pass) ->
