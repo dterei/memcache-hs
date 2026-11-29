@@ -162,7 +162,7 @@ import           Data.Default
 import           Data.Fixed               (Milli)
 import           Data.Hashable            (hash)
 import           Data.IORef
-import           Data.List                (find)
+import           Data.List                (find, sortOn)
 import           Data.Maybe               (isJust)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as T
@@ -624,7 +624,7 @@ keyedOpWith c resend check k makeReq = do
 -- flag, in decimal, as the batch encoders in "Database.Memcache.Socket" do.
 -- memcached copies it into the reply, and that matches the reply to its
 -- request. A request may get no reply, as a quiet miss does. The results are
--- grouped by server, and keep the order given within a server.
+-- in the order of the requests.
 --
 -- Like 'keyedOp', a batch is sent again after a failure, even one after the
 -- server may have carried out some of its requests, so use it only for
@@ -656,14 +656,14 @@ keyedOpWith c resend check k makeReq = do
 keyedBatchOp :: Cluster -> [(Key, WireKey -> Int -> ByteString)] -> IO [(Key, Response)]
 keyedBatchOp c requests = do
     groups <- foldM add [] (zip [0..] requests)
-    concat <$> mapM run groups
+    map snd . sortOn fst . concat <$> mapM run groups
   where
     add groups (opaque, (key, makeRequest)) = do
       wire <- either (throwIO . ClientError) return (encodeKey key)
       server <- cGetServerForKey c c key
       case server of
         Nothing -> throwIO $ ClientError NoServersReady
-        Just s -> return (insertGroup s (key, opaqueFlag opaque, makeRequest wire opaque) groups)
+        Just s -> return (insertGroup s (opaque, key, opaqueFlag opaque, makeRequest wire opaque) groups)
 
     opaqueFlag opaque = C.pack ('O' : show opaque)
 
@@ -704,13 +704,13 @@ keyedBatchOp c requests = do
       case (responseCode response, find (B.isPrefixOf "O") (responseTokens response)) of
         ("MN", _) -> return (reverse acc)
         ("EN", Nothing) | _ : rest <- pending -> recvUntilMN restartTimeout connection rest acc
-        (_, opaque) -> case dropWhile (\(_, opaque', _) -> Just opaque' /= opaque) pending of
-          (key, _, _) : rest -> recvUntilMN restartTimeout connection rest ((key, response) : acc)
+        (_, opaque) -> case dropWhile (\(_, _, opaque', _) -> Just opaque' /= opaque) pending of
+          (n, key, _, _) : rest -> recvUntilMN restartTimeout connection rest ((n, (key, response)) : acc)
           [] -> throwIO $ ProtocolError UnexpectedResponse
             { protocolError = "Expected a reply to a request in the batch, got: "
                 <> show (C.unwords (responseCode response : responseTokens response)) }
 
-    request (_, _, req) = req
+    request (_, _, _, req) = req
 
     batchSize = 256 :: Int
 
