@@ -38,16 +38,10 @@ type Delta      = Word64
 -- that one in the past expires the value at once.
 --
 -- memcached takes an expiration as a signed 32-bit number, so the latest Unix
--- time it takes is @2147483647@ (2^31 - 1), 03:14:07 UTC on 19 January 2038:
--- use that or less. This client sends @2147483648@ or more as it is.
--- memcached 1.6.45 and later (1.6.40 for 'Database.Memcache.Client.flush')
--- reject such a number with @CLIENT_ERROR@, which the operation throws as
--- v'Database.Memcache.Errors.ProtocolError'
--- 'Database.Memcache.Errors.BadCommand', having changed nothing. Earlier
--- releases do the same on a 32-bit system, but on a 64-bit one read such a
--- number as negative, and so in the past: the value expires at once, though
--- the operation reports success. The notes on expiration in
--- "Database.Memcache.Client" say what each operation does.
+-- time it takes is @2147483647@ (2^31 - 1), 03:14:07 UTC on 19 January 2038.
+-- "Database.Memcache.Client" throws v'Database.Memcache.Errors.ClientError'
+-- 'Database.Memcache.Errors.InvalidArgument' for a larger one, before sending
+-- anything.
 type Expiration = Word32
 -- | Application-defined value flags.
 type Flags      = Word32

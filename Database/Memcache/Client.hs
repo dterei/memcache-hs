@@ -124,26 +124,9 @@ also have the following concepts exposed by Memcached:
                  which the value should expire, so one in the past expires it
                  at once. memcached takes an expiration as a signed 32-bit
                  number, so the latest timestamp it takes is @2147483647@
-                 (2^31 - 1), 03:14:07 UTC on 19 January 2038: use that or
-                 less. This client sends a larger one, up to 'maxBound', as
-                 it is, and what memcached does with it depends on its
-                 version. memcached 1.6.45 and later reject the request with
-                 @CLIENT_ERROR@, which the operation throws as
-                 v'ProtocolError' 'BadCommand', and carry out none of it:
-                 'touch' and 'gat' leave the value's expiration as it was,
-                 and 'increment' and 'decrement' fail even for a key that
-                 exists. Earlier releases do the same on a 32-bit system, but
-                 on a 64-bit one read such a number as negative, and so in
-                 the past: they report success, but the value expires at
-                 once. 'set', 'setMany', 'add', 'replace' and 'cas' return a
-                 version for a value that is already gone, 'touch' returns a
-                 version too, and 'gat' returns the value it finds, which
-                 then expires. 'increment' and 'decrement' create a missing
-                 key with the 'Initial' value and return it, but the key
-                 expires at once, so each call returns the 'Initial' value
-                 again. For 'flush', memcached rejects such a time from
-                 1.6.40 on, and 'flush' throws, flushing nothing; read as
-                 negative, the time flushes at once.
+                 (2^31 - 1), 03:14:07 UTC on 19 January 2038. A larger one
+                 throws v'ClientError' 'InvalidArgument' before anything is
+                 sent.
 
   [@flags@] Each value can have a small amount of fixed metadata associated
             with it beyond the value itself, these are the 'Flags'.
@@ -354,6 +337,7 @@ getMany c keys = do
 -- expiration value of @0@ to store forever.
 gat :: Client -> Key -> Expiration -> IO (Maybe (Value, Flags, Version))
 gat c k e = do
+  checkExpiration e
   response <- keyedOpExpecting c "GAT" getReplies k (`gatRequest` e)
   status <- responseStatus response
   case (responseCode response, status) of
@@ -366,6 +350,7 @@ gat c k e = do
 -- Use an expiration value of @0@ to store forever.
 touch :: Client -> Key -> Expiration -> IO (Maybe Version)
 touch c k e = do
+  checkExpiration e
   response <- keyedOpExpecting c "TOUCH" touchReplies k (`touchRequest` e)
   status <- responseStatus response
   case status of
@@ -388,9 +373,9 @@ set c k v f e = store c k v f e Nothing Set "SET"
 -- order, so its last entry in the result is the version now stored. Use an
 -- expiration value of @0@ to store forever.
 --
--- Every key, and the length of every value, is checked before anything is
--- sent, so an invalid key or a value larger than 1 GiB stores nothing. Every
--- value is therefore evaluated before the first request is sent. Each
+-- Every key, value length and expiration is checked before anything is
+-- sent, so an invalid one stores nothing. Every value is therefore evaluated
+-- before the first request is sent. Each
 -- server's pairs are sent in batches of up to 256 that close early once their
 -- requests reach 1 MiB (a larger request goes alone). Each reply in a batch
 -- has its own 'optsServerTimeout', as a 'set' would: the first reply's also
@@ -403,7 +388,7 @@ set c k v f e = store c k v f e Nothing Set "SET"
 -- throws, some of the pairs may have been stored.
 setMany :: Client -> [(Key, Value, Flags, Expiration)] -> IO [(Key, Version)]
 setMany c items = do
-  mapM_ (\(_, v, _, _) -> checkValue v) items
+  mapM_ (\(_, v, _, e) -> checkValue v >> checkExpiration e) items
   replies <- keyedBatchOp c [(k, \wire -> setManyRequest wire v f e) | (k, v, f, e) <- items]
   mapM stored replies
   where
@@ -424,6 +409,7 @@ setMany c items = do
 cas :: Client -> Key -> Value -> Flags -> Expiration -> Version -> IO (Maybe Version)
 cas c k v f e ver = do
   checkValue v
+  checkExpiration e
   response <- keyedOpExpectingOnce c "SET" storeReplies k (\wire -> storeRequest Set wire v f e (Just ver))
   status <- responseStatus response
   case status of
@@ -438,6 +424,7 @@ cas c k v f e ver = do
 add :: Client -> Key -> Value -> Flags -> Expiration -> IO (Maybe Version)
 add c k v f e = do
   checkValue v
+  checkExpiration e
   response <- keyedOpExpectingOnce c "ADD" storeReplies k (\wire -> storeRequest Add wire v f e Nothing)
   status <- responseStatus response
   case status of
@@ -455,6 +442,7 @@ add c k v f e = do
 replace :: Client -> Key -> Value -> Flags -> Expiration -> Maybe Version -> IO (Maybe Version)
 replace c k v f e ver = do
   checkValue v
+  checkExpiration e
   response <- resendUnlessVersioned ver c "REPLACE" storeReplies k (\wire -> storeRequest Replace wire v f e ver)
   status <- responseStatus response
   case status of
@@ -467,6 +455,7 @@ replace c k v f e ver = do
 store :: Cluster -> Key -> Value -> Flags -> Expiration -> Maybe Version -> StoreMode -> String -> IO Version
 store c k v f e ver mode operation = do
   checkValue v
+  checkExpiration e
   response <- keyedOpExpecting c operation storeReplies k (\wire -> storeRequest mode wire v f e ver)
   status <- responseStatus response
   case status of
@@ -479,6 +468,12 @@ store c k v f e ver mode operation = do
 -- before a connection is taken.
 checkValue :: Value -> IO ()
 checkValue value = when (B.length value > maxValueLength) $ throwStatus ErrValueTooLarge
+
+-- | Reject an expiration over 2147483647, the most memcached takes, before
+-- anything is sent.
+checkExpiration :: Expiration -> IO ()
+checkExpiration e = when (e > 2147483647) $
+  throwIO $ ClientError (InvalidArgument "expiration exceeds 2147483647")
 
 -- | Increment a numeric value stored against a key, returning the incremented
 -- value and the @Version@ identifier of the key-value pair. Throws
@@ -510,6 +505,7 @@ decrement c k d create ver = arithmetic c k d create ver Decr "DECREMENT"
 
 arithmetic :: Cluster -> Key -> Delta -> Maybe (Initial, Expiration) -> Maybe Version -> ArithMode -> String -> IO (Maybe (Word64, Version))
 arithmetic c k d create ver mode operation = do
+  mapM_ (checkExpiration . snd) create
   response <- keyedOpExpectingOnce c operation arithmeticReplies k (\wire -> arithmeticRequest mode wire d create ver)
   status <- responseStatus response
   case status of
@@ -605,14 +601,9 @@ deleteMany c keys = do
 -- rather than immediately.
 --
 -- As with an 'Expiration', a time of up to 30 days (@2592000@) is a number of
--- seconds from now, and a larger one a Unix time, up to @2147483647@
--- (2^31 - 1), since memcached takes it as a signed 32-bit number. memcached
--- 1.6.40 and later reject a time of @2147483648@ or more, 'maxBound'
--- included, with @CLIENT_ERROR@, and flush nothing; 'flush' then throws
--- v'ProtocolError' 'BadCommand'. Earlier releases do the same on a 32-bit
--- system, but on a 64-bit one read such a time as negative, and flush at
--- once, as with 'Nothing'. memcached flushes nothing, though, for a Unix time
--- from before it started.
+-- seconds from now, and a larger one a Unix time, up to @2147483647@; a later
+-- one throws v'ClientError' 'InvalidArgument' before anything is sent.
+-- memcached flushes nothing, though, for a Unix time from before it started.
 --
 -- @flush_all@ is sent to every server in turn, including servers marked dead,
 -- which would otherwise keep their values and serve them once they are used
@@ -630,6 +621,7 @@ deleteMany c keys = do
 -- flushed. 'NoServersReady' is thrown only when the client has no servers.
 flush :: Client -> Maybe Expiration -> IO ()
 flush c e = do
+  mapM_ checkExpiration e
   servers <- getServers c
   when (null servers) $ throwIO (ClientError NoServersReady)
   outcomes <- mapM flushServer servers
