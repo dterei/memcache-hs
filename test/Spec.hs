@@ -1316,6 +1316,32 @@ main = hspec $ do
         Client.set client "key" (B.take valueLimit over) 0 0
           `shouldThrow` (== ClientError NoServersReady)
 
+  -- Every connection attempt is refused, as for oversized values, so an
+  -- operation that sent its request would throw "Connection refused" instead.
+  describe "oversized expirations" $ do
+    forM_
+      [ ("set", \c e -> void (Client.set c "key" "v" 0 e))
+      , ("setMany", \c e -> void (Client.setMany c [("one", "v", 0, 0), ("two", "v", 0, e)]))
+      , ("add", \c e -> void (Client.add c "key" "v" 0 e))
+      , ("replace", \c e -> void (Client.replace c "key" "v" 0 e Nothing))
+      , ("cas", \c e -> void (Client.cas c "key" "v" 0 e 1))
+      , ("touch", \c e -> void (Client.touch c "key" e))
+      , ("gat", \c e -> void (Client.gat c "key" e))
+      , ("increment", \c e -> void (Client.increment c "key" 1 (Just (0, e)) Nothing))
+      , ("decrement", \c e -> void (Client.decrement c "key" 1 (Just (0, e)) Nothing))
+      , ("flush", \c e -> Client.flush c (Just e)) ] $ \(operation, run) ->
+      it ("rejects an expiration over 2147483647 from " <> operation <> " without sending anything") $
+        withRefusingClient Client.def $ \client ->
+          forM_ [2147483648, maxBound] $ \e ->
+            run client e `shouldThrow` (== ClientError (InvalidArgument "expiration exceeds 2147483647"))
+
+    it "sends an expiration of 2147483647" $
+      withServerAndClient [MR "HD c1\r\n", MR "OK\r\n"] $ \server client -> do
+        Client.set client "key" "v" 0 2147483647 `shouldReturn` 1
+        Client.flush client (Just 2147483647)
+        mockRequests server `shouldReturn`
+          ["version\r\n", "ms key 1 F0 T2147483647 MS c\r\nv\r\n", "flush_all 2147483647\r\n"]
+
   -- A reply the request cannot get is likely an earlier request's, so the
   -- connection must be closed. Kept, it would answer the next request with
   -- the stale reply scripted after it, such as "VA 3 f9 c9\r\nold\r\n".

@@ -85,8 +85,9 @@ data ClientError
     -- | A key was rejected before being sent: it is empty, or longer than 250
     -- bytes as given or once encoded.
     | InvalidKey String
-    -- | A 'Database.Memcache.Client.stats' argument was rejected before being
-    -- sent: it is empty, longer than 250 bytes, or contains control bytes.
+    -- | An argument was rejected before being sent: an expiration over
+    -- 2147483647, or a 'Database.Memcache.Client.stats' argument that is
+    -- empty, longer than 250 bytes, or contains control bytes.
     | InvalidArgument String
     deriving (Eq, Show)
 
