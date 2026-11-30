@@ -32,11 +32,12 @@ import Data.Maybe (isJust)
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.Encoding as T
+import Data.Time.Clock (NominalDiffTime)
 import qualified Data.Vector as V
 import Data.Version (Version, makeVersion)
 import qualified Data.Version as Version
 import Data.Word (Word64)
-import Database.Memcache.Client (Client, optsServerSpecsToServers, optsServerOptions, optsServerTimeout)
+import Database.Memcache.Client (Client, optsServerSpecsToServers, optsServerOptions, optsTimeout)
 import qualified Database.Memcache.Client as Client
 import Database.Memcache.Cluster (Options, getServers, setServers)
 import Database.Memcache.Errors (ClientError (Timeout), MemcacheError (ClientError, DiscoveryError))
@@ -45,7 +46,7 @@ import Database.Memcache.Socket (Connection, crlf, recvRawUntil, sendRaw, versio
 import Database.Memcache.Types.Authentication (Authentication (NoAuth))
 import Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import Database.Memcache.Types.ServerSpec (ServerSpec (..), parseServerSpec)
-import Database.Memcache.Util (note, readDecimal, withDetail)
+import Database.Memcache.Util (note, readDecimal, toMicroseconds, withDetail)
 import Network.Socket (HostName, ServiceName)
 import System.Mem.Weak (Weak, deRefWeak)
 import System.Timeout (timeout)
@@ -111,7 +112,7 @@ newtype ConfigurationEndpoint
 -- The thread runs with asynchronous exceptions unmasked, even if this is
 -- called with them masked, as in the acquire action of a @bracket@.
 --
--- The first discovery must finish within 'optsServerTimeout' (connecting,
+-- The first discovery must finish within 'optsTimeout' (connecting,
 -- which asks for the version, then asking for it again and for the cluster
 -- configuration), or this throws v'ClientError' 'Timeout'. If the endpoint
 -- sends an error reply, such as the @ERROR@ that plain memcached sends as it
@@ -187,9 +188,9 @@ newtype ConfigurationEndpoint
 -- like any other refresh, and the connections the client opens to the nodes
 -- it discovers are checked in the same way.
 --
--- N.B. The interval is in the same units as 'threadDelay'.
-newClient :: Options -> Int -> ConfigurationEndpoint -> IO Client
-newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClient resolveCluster'
+-- N.B. The interval is in seconds.
+newClient :: Options -> ConfigurationEndpoint -> NominalDiffTime -> IO Client
+newClient options cfgEndpoint interval = bracket acquireCfgClient releaseCfgClient resolveCluster'
   where
     acquireCfgClient = Client.newClient [unConfigurationEndpoint cfgEndpoint] options
     -- This quits the first discovery's client, not the client returned, so
@@ -237,7 +238,7 @@ newClient options interval cfgEndpoint = bracket acquireCfgClient releaseCfgClie
 -- the first discovery's version keeps that refresh from rolling the servers
 -- back as well.
 repeatAutoDiscover
-  :: Options -> Int -> ConfigurationEndpoint -> Weak (MVar (V.Vector Server)) -> IORef Bool
+  :: Options -> NominalDiffTime -> ConfigurationEndpoint -> Weak (MVar (V.Vector Server)) -> IORef Bool
   -> ConfigVersion -> Nodes -> IO ()
 repeatAutoDiscover opts interval cfgEndpoint servers stopped initialVersion initialNodes = do
   cfgClient <- Client.newClient [unConfigurationEndpoint cfgEndpoint] opts
@@ -245,7 +246,7 @@ repeatAutoDiscover opts interval cfgEndpoint servers stopped initialVersion init
   -- garbage collected meanwhile. The 'MVar' is dropped at once, so that the
   -- thread doesn't keep it reachable while it waits.
   let next version nodes = do
-        threadDelay interval
+        threadDelay (toMicroseconds interval)
         quitting <- readIORef stopped
         reachable <- isJust <$> deRefWeak servers
         when (reachable && not quitting) $ refresh version nodes
@@ -354,14 +355,11 @@ resolveCluster cfgClient = do
 
 -- Run 'resolveCluster', throwing 'ClientError' 'Timeout' unless it finishes,
 -- connecting and both requests included, within the options'
--- 'optsServerTimeout'.
+-- 'optsTimeout'.
 resolveClusterWithin :: Options -> Client -> IO (ConfigVersion, [(ServerSpec, Text)])
 resolveClusterWithin opts cfgClient = do
-  found <- timeout serverTimeout $ resolveCluster cfgClient
+  found <- timeout (toMicroseconds (optsTimeout opts)) $ resolveCluster cfgClient
   maybe (throwIO $ ClientError Timeout) pure found
-  where
-    -- 'optsServerTimeout' is in milliseconds; 'timeout' takes microseconds.
-    serverTimeout = truncate (optsServerTimeout opts * 1000)
 
 -- Handle the raw response from /memcached/, returning the configuration's
 -- version and its line of nodes. Both requests get the configuration in the

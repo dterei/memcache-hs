@@ -67,7 +67,7 @@ data ClientError
     -- chose none.
     = NoServersReady
     -- | The attempt that ended an operation ran out of time
-    -- ('Database.Memcache.Cluster.optsServerTimeout'): the last attempt, or,
+    -- ('Database.Memcache.Cluster.optsTimeout'): the last attempt, or,
     -- for a request that mustn't be sent twice, the attempt that had started
     -- sending it. The attempt may have been waiting for a free connection to
     -- the server, connecting, authenticating, checking the server's version,

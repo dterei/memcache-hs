@@ -42,7 +42,7 @@ too long for the system, when an operation connects to it.
 We support the following logic for handling failure in operations:
 
 * __Timeouts__: we time out any attempt at an operation that takes longer
-                than 'optsServerTimeout', including time spent waiting for a
+                than 'optsTimeout', including time spent waiting for a
                 free connection to the server, and consider it failed. The
                 batches of 'getMany', 'setMany' and 'deleteMany' have that
                 time for each reply instead, as their single requests would.
@@ -158,7 +158,7 @@ also have the following concepts exposed by Memcached:
                  which holds the key and a header as well as the value, so
                  even at @-I 1024m@ memcached refuses a value of exactly
                  1 GiB. An attempt must send or read the whole value within
-                 'optsServerTimeout', so over a network, a value of more
+                 'optsTimeout', so over a network, a value of more
                  than a few tens of MiB can need more than the default
                  750 ms: at 1 Gbit/s, 750 ms carries less than 90 MiB.
 
@@ -252,7 +252,7 @@ type StatResults = [(ByteString, ByteString)]
 -- connection to every server it uses, every time. Each pool holds as many
 -- connections as 'soNumResources' and 'soNumStripes' allow, four by default,
 -- so concurrent requests to a server beyond that wait for a free connection.
--- The wait counts towards each attempt's 'optsServerTimeout'. If the last
+-- The wait counts towards each attempt's 'optsTimeout'. If the last
 -- attempt runs out of time while still waiting, the server isn't marked down;
 -- running out of time afterwards is a server failure, however long the wait
 -- was.
@@ -330,7 +330,7 @@ get c k = do
 -- Missing keys are omitted from the result.
 --
 -- The requests to each server are pipelined, in batches of up to 256 keys.
--- Each reply in a batch has its own 'optsServerTimeout', as a 'get' would:
+-- Each reply in a batch has its own 'optsTimeout', as a 'get' would:
 -- the first reply's also covers waiting for a connection and sending the
 -- batch, and each later reply's starts once the reply before it has been
 -- read. So a server that sends each reply just in time can hold a batch of
@@ -393,7 +393,7 @@ set c k v f e = store c k v f e Nothing Set "SET"
 -- value is therefore evaluated before the first request is sent. Each
 -- server's pairs are sent in batches of up to 256 that close early once their
 -- requests reach 1 MiB (a larger request goes alone). Each reply in a batch
--- has its own 'optsServerTimeout', as a 'set' would: the first reply's also
+-- has its own 'optsTimeout', as a 'set' would: the first reply's also
 -- covers waiting for a connection and sending the batch, and each later
 -- reply's starts once the reply before it has been read. So a server that
 -- sends each reply just in time can hold a batch of /n/ pairs for about
@@ -576,7 +576,7 @@ delete c k ver = do
 -- does. The deletes are unconditional, like 'delete' with 'Nothing'.
 --
 -- As in 'getMany', each reply in a batch of up to 256 keys has its own
--- 'optsServerTimeout', the first reply's also covering waiting for a
+-- 'optsTimeout', the first reply's also covering waiting for a
 -- connection and sending the batch. So a server that sends each reply just in
 -- time can hold a batch of /n/ keys for about /n/ + 1 timeouts per attempt,
 -- as /n/ calls to 'delete' would.
@@ -619,9 +619,9 @@ deleteMany c keys = do
 -- again. As for any operation, each server's request is retried after a
 -- failure, and a server whose attempts all fail is marked dead, or, if it was
 -- marked already, marked again from then. A server marked dead that answers
--- stays marked until 'optsDeadRetryDelay' has passed since it was marked. So
+-- stays marked until 'optsDeadTimeout' has passed since it was marked. So
 -- a server that is down delays every flush, even while it is marked dead: by
--- 'optsFailRetryDelay' before each retry, and by 'optsServerTimeout' for each
+-- 'optsRetryDelay' before each retry, and by 'optsTimeout' for each
 -- attempt it doesn't answer.
 --
 -- A server that fails, or gives a reply other than @OK@, doesn't stop the

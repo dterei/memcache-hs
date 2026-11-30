@@ -462,7 +462,7 @@ pausedSpecs executable = do
     withMemcachedProcess executable [] $ \(port, process) -> do
       let spec = ServerSpec "127.0.0.1" (show port) M.NoAuth
       client <- M.newClient [spec]
-        M.def { M.optsServerTimeout = 300, M.optsFailRetryDelay = 1000 }
+        M.def { M.optsTimeout = 0.3, M.optsRetryDelay = 1 }
       other <- M.newClient [spec] M.def
       [server] <- toList <$> Cluster.getServers client
       mapM_ (\value -> M.set other key value 0 0) initial
@@ -510,7 +510,7 @@ connectionLimitSpecs executable authfile = do
       -- A server marked dead is tried again at once, so that a get shows
       -- when memcached has room again.
       client <- M.newClient [ServerSpec "127.0.0.1" (show port) auth]
-        M.def { M.optsFailRetryDelay = 10, M.optsDeadRetryDelay = 0 }
+        M.def { M.optsRetryDelay = 0.01, M.optsDeadTimeout = 0 }
       [server] <- toList <$> Cluster.getServers client
       withConnectionsHeld port $ do
         M.get client "integration-limit"
@@ -582,7 +582,7 @@ largeItemSpecs executable =
       -- Each attempt has 10 s, as sending or reading the value can take
       -- longer than the default 750 ms on a busy machine.
       client <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth]
-        M.def { M.optsServerTimeout = 10000 }
+        M.def { M.optsTimeout = 10 }
       let key = "integration-over-128-mib"
           value = B.replicate (128 * 1024 * 1024 + 1) 'v'
       version <- M.set client key value 5 0
@@ -619,7 +619,7 @@ elastiCacheSpecs port =
     endpoint <- either fail pure $
       EC.parseConfigurationEndpoint ("memcached://127.0.0.1:" <> show port <> "/x.cfg")
     -- The outer timeout turns a hang into a failure.
-    timeout 5000000 (EC.newClient M.def (3600 * 1000000) endpoint) `shouldThrow`
+    timeout 5000000 (EC.newClient M.def endpoint 3600) `shouldThrow`
       (== M.DiscoveryError "Configuration endpoint replied: ERROR")
 
 newClient :: Int -> IO M.Client

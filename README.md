@@ -104,7 +104,7 @@ around your whole program, a worker or a test, not around single requests.
 Each server's pool holds up to four connections by default, so more concurrent
 requests than that to the same server wait for a free one; see
 [Architecture Notes](#architecture-notes) to allow more. The wait counts
-towards each attempt's `optsServerTimeout`. An attempt that runs out of time
+towards each attempt's `optsTimeout`. An attempt that runs out of time
 while still waiting is retried like any failed attempt, but if it was the last
 attempt, the operation fails with `Timeout` and the server isn't marked dead.
 An attempt that runs out of time afterwards, while opening, authenticating or
@@ -131,7 +131,7 @@ connection with `ERROR Too many open connections` and closes it. That is a
 failure too, as a refused connection is. Nothing has been sent yet, so the
 operation is retried, even one that mustn't be sent twice. Once every attempt
 has got that reply, it fails with `ServerError` and the server is marked dead,
-so in a cluster its keys go to other servers until `optsDeadRetryDelay` has
+so in a cluster its keys go to other servers until `optsDeadTimeout` has
 passed. Other `ERROR` replies, which memcached sends for a command it doesn't
 know, fail at once with `UnknownOp`.
 
@@ -203,14 +203,14 @@ macOS, including the terminating NUL.
 `Database.Memcache.ElastiCacheClient` creates a client from an ElastiCache
 configuration endpoint (the address containing `.cfg`). It discovers the
 cluster's nodes, then refreshes the node list in a background thread on the
-given interval, in microseconds as for `threadDelay`:
+given interval, in seconds:
 
 ```haskell
 import qualified Database.Memcache.ElastiCacheClient as EC
 
   endpoint <- either fail pure $
     EC.parseConfigurationEndpoint "memcached://mycluster.abc123.cfg.use1.cache.amazonaws.com:11211"
-  mc <- EC.newClient M.def (60 * 1000000) endpoint
+  mc <- EC.newClient M.def endpoint 60
 ```
 
 `M.quit` stops the thread, so that no refresh replaces the servers once their
@@ -300,7 +300,7 @@ own pool, and grabbing a connection from it (`Server.withSocket`) blocks other
 requests using that connection until the operation completes. `getMany`,
 `setMany` and `deleteMany` are the exception: they pipeline Meta Text requests
 to each server in batches of up to 256, each batch over one pooled connection.
-Each reply in a batch has its own `optsServerTimeout`, as the single requests
+Each reply in a batch has its own `optsTimeout`, as the single requests
 the batch stands for would: the first reply's also covers waiting for a
 connection and sending the batch, and each later reply's starts once the reply
 before it has been read. So a server that sends each reply just in time can
