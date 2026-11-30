@@ -11,6 +11,7 @@ import qualified Database.Memcache.Cluster as Cluster
 import qualified Database.Memcache.ElastiCacheClient as EC
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Errors  as E
+import           Database.Memcache.Lookup  (addressesOf, newLookup)
 import qualified Database.Memcache.Server  as Server
 import           Database.Memcache.Socket
 import           Database.Memcache.Types   (ServerSpec (..), parseServerSpec)
@@ -1515,6 +1516,53 @@ main = hspec $ do
         (end - start) `shouldSatisfy` (< 2)
         mockRequests server `shouldReturn` ["version\r\n", "mn\r\n", "version\r\n", "mn\r\n"]
         readIORef (Server.failed s) `shouldReturn` 0
+
+    -- The resolver ignores asynchronous exceptions until let go (after 5 s at
+    -- most). Run as connecting runs, masked and holding a slot, the attempt
+    -- must still time out on time, as a server failure.
+    it "times out an attempt whose host lookup can't be interrupted" $
+      withServerAndClientOpts oneAttempt { Client.optsServerTimeout = 300 } [Noop] $ \_ client -> do
+        [s] <- toList <$> Cluster.getServers client
+        hostLookup <- newLookup
+        held <- newEmptyMVar
+        finished <- newEmptyMVar
+        let resolve _ _ _ = uninterruptibleMask_ (readMVar held) >> putMVar finished () >> return []
+            connecting s' = Server.withSocket s' $ \_ -> mask_ (addressesOf hostLookup resolve "memcached.test" "11211")
+        release <- forkIO $ threadDelay 5000000 >> void (tryPutMVar held ())
+        start <- getMonotonicTime
+        Cluster.allOp' client connecting `shouldThrow` (== ClientError Timeout)
+        end <- getMonotonicTime
+        (end - start) `shouldSatisfy` (< 2)
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+        void (tryPutMVar held ())
+        killThread release
+        timeout 1000000 (takeMVar finished) `shouldReturn` Just ()
+
+    -- An attempt that finds a lookup left running by a timeout waits for it.
+    it "waits for the host lookup that a timed-out attempt left running" $ do
+      hostLookup <- newLookup
+      calls <- newIORef (0 :: Int)
+      held <- newEmptyMVar
+      let resolve _ _ _ = atomicModifyIORef' calls (\n -> (n + 1, ())) >> readMVar held >> return []
+          lookUp = addressesOf hostLookup resolve "memcached.test" "11211"
+      timeout 100000 lookUp `shouldReturn` Nothing
+      waiting <- async lookUp
+      timeout 1000000 (waitUntilBlocked waiting) `shouldReturn` Just ()
+      putMVar held ()
+      timeout 1000000 (wait waiting) `shouldReturn` Just []
+      readIORef calls `shouldReturn` 1
+
+    -- A failed lookup's error reaches its waiters and isn't kept.
+    it "rethrows the error of a host lookup that fails, then looks it up again" $ do
+      hostLookup <- newLookup
+      firstCall <- newIORef True
+      let resolve _ _ _ = do
+            first <- atomicModifyIORef' firstCall (False,)
+            if first then ioError (userError "no such host") else return []
+          lookUp = addressesOf hostLookup resolve "memcached.test" "11211"
+      timeout 1000000 (try lookUp)
+        `shouldReturn` Just (Left (userError "no such host") :: Either IOError [N.AddrInfo])
+      timeout 1000000 lookUp `shouldReturn` Just []
 
     -- Each attempt runs with asynchronous exceptions as the caller has them:
     -- a caller that masks them gets every attempt masked, and one that
@@ -4019,12 +4067,12 @@ main = hspec $ do
           length <$> Cluster.getServers client `shouldReturn` 1
 
     -- Making b's server waits with asynchronous exceptions masked
-    -- uninterruptibly, so that the refresh thread can't be interrupted, as
-    -- while it looks the endpoint's name up, and the client is quit
-    -- meanwhile. quit returns at once all the same, and the kill lands once
-    -- the wait is over. If the thread that sends the kill runs late, the
-    -- refresh reaches the swap first, and the flag stops the swap. Either
-    -- way, the refresh replaces no servers, and its connection is closed.
+    -- uninterruptibly, so that the refresh thread can't be interrupted, and
+    -- the client is quit meanwhile. quit returns at once all the same, and
+    -- the kill lands once the wait is over. If the thread that sends the kill
+    -- runs late, the refresh reaches the swap first, and the flag stops the
+    -- swap. Either way, the refresh replaces no servers, and its connection
+    -- is closed.
     it "returns from quit at once while the refresh thread can't be interrupted" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->

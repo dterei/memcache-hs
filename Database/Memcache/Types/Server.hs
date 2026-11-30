@@ -17,6 +17,7 @@ module Database.Memcache.Types.Server (
         Server(..), Slot
     ) where
 
+import           Database.Memcache.Lookup       (Lookup)
 import           Database.Memcache.Socket       (Connection)
 import           Database.Memcache.Types        (Authentication)
 
@@ -52,7 +53,10 @@ data Server = Server {
         -- so that a timeout can tell an attempt still waiting for a slot,
         -- which never reached the server, from one that has taken a slot.
         -- 'Nothing' on the server itself.
-        slotTaken :: Maybe (IORef Bool)
+        slotTaken :: Maybe (IORef Bool),
+        -- | The server's host lookup, while one runs. New connections wait
+        -- for it rather than start another.
+        hostLookup :: Lookup
     }
 
 -- | A place in a server's pool for one connection, which @withSocket@ opens
