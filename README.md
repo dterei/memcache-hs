@@ -100,8 +100,8 @@ requests. A client created for each request opens a new connection to every
 server it uses (and authenticates, if credentials are set) every time.
 `M.withClient` closes a client's connections when an action ends, so use it
 around your whole program, a worker or a test, not around single requests.
-Each server's pool holds one connection by default, so concurrent requests to
-the same server wait for each other; see
+Each server's pool holds up to four connections by default, so more concurrent
+requests than that to the same server wait for a free one; see
 [Architecture Notes](#architecture-notes) to allow more. The wait counts
 towards each attempt's `optsServerTimeout`. An attempt that runs out of time
 while still waiting is retried like any failed attempt, but if it was the last
@@ -302,15 +302,15 @@ the batch stands for would: the first reply's also covers waiting for a
 connection and sending the batch, and each later reply's starts once the reply
 before it has been read. So a server that sends each reply just in time can
 hold a batch of n requests for about n + 1 timeouts per attempt. Meanwhile the
-batch keeps its connection, so with the default pool of one connection (see
-below), other requests to that server wait for it, and those that run out of
-time waiting throw `Timeout` without marking the server down.
+batch keeps its connection, so once every connection in the pool (see below)
+is in use, other requests to that server wait for one, and those that run out
+of time waiting throw `Timeout` without marking the server down.
 
-By default each server's pool holds a single connection
-(`soNumResources = 1`), so concurrent operations against the same server wait
-for each other. Raising `soNumResources` in the `ServerOptions` set through
-`optsServerOptions` allows concurrent operations without requiring a separate
-pool implementation.
+By default each server's pool holds up to four connections
+(`soNumResources = 4`), so up to four operations against the same server run
+at once, and others wait for a free connection. Raising `soNumResources` in
+the `ServerOptions` set through `optsServerOptions` allows more concurrent
+operations without requiring a separate pool implementation.
 
 Either way, a pool is fine for now.
 

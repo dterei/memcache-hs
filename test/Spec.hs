@@ -1363,7 +1363,7 @@ main = hspec $ do
         -- machine can't turn the drop into a timeout.
         dropping = fastStaysDead { Client.optsServerTimeout = 5000 }
         withRetries n = dropping { Client.optsServerRetries = n }
-        -- Up to three connections to the server, rather than one.
+        -- Up to three connections to the server.
         threeConnections opts = opts
           { Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 3 } }
         -- Leave three connections idle in the pool, each closed by the mock,
@@ -1575,7 +1575,7 @@ main = hspec $ do
     -- reads. The mock serves one connection at a time: it answers that
     -- thread once it has sent the late reply, 250 ms after the get gives up.
     it "doesn't hand the connection of a request that timed out to a waiting thread" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 500 })
         [DelayMS 750 (MR "VA 3 f9 c9\r\nold\r\n"), MR "VA 3 f2 c7\r\nfoo\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           timingOut <- async $ Client.get client "key"
@@ -1602,7 +1602,7 @@ main = hspec $ do
           [DelayMS 300 CloseConnection], ["version\r\n", "mg key v f c\r\n"], isUnexpectedEOF)
       ] $ \(request, run, replies, requests, failure) ->
       it ("doesn't hand the connection of " <> request <> " to a waiting thread") $
-        withServerAndClientOpts oneAttempt (replies ++ [MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server client -> do
+        withServerAndClientOpts (oneConnection oneAttempt) (replies ++ [MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           failing <- async $ run client
           waitForRequests server (length requests) `shouldReturn` requests
@@ -1623,7 +1623,7 @@ main = hspec $ do
       , ("stats", \c -> void (Client.stats c Nothing), [MR "END\r\n"], ["stats\r\n"])
       ] $ \(operation, run, replies, requests) ->
       it ("doesn't mark a server dead when " <> operation <> " times out waiting for its only connection") $
-        withServerAndClientOpts fastStaysDead replies $ \server client -> do
+        withServerAndClientOpts (oneConnection fastStaysDead) replies $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           done <- newEmptyMVar
@@ -1727,7 +1727,7 @@ main = hspec $ do
     -- against the server although it waited first: its only attempt marks
     -- the server dead.
     it "marks a server dead when a request that waited for its connection times out using it" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0 } [Noop, Noop] $ \server client -> do
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0 }) [Noop, Noop] $ \server client -> do
         [s] <- toList <$> Cluster.getServers client
         held <- newEmptyMVar
         release <- newEmptyMVar
@@ -1747,7 +1747,7 @@ main = hspec $ do
     -- the connection, and its only attempt marks the server dead. With a new
     -- 1 s once it had the connection, it would get the reply.
     it "counts the wait for the connection towards the attempt's timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 })
         [DelayMS 800 (MR "HD\r\n")] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1770,7 +1770,7 @@ main = hspec $ do
     -- marks the server dead. The mock may read the batch's mn once that
     -- reply is sent.
     it "counts the wait for the connection towards the timeout of a batch's first reply" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsServerTimeout = 1000 })
         [DelayMS 800 (MR "VA 1 c1 O0\r\na\r\n"), MR "MN\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1850,7 +1850,7 @@ main = hspec $ do
     -- thread holds for 800 ms. The second attempt starts 1 s later, gets the
     -- connection, and the mock drops it.
     it "marks a server dead when a wait timeout is followed by a server failure" $
-      withServerAndClientOpts fastStaysDead { Client.optsFailRetryDelay = 1000 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsFailRetryDelay = 1000 })
         [CloseConnection] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1868,7 +1868,7 @@ main = hspec $ do
     -- touch has given up. The second attempt starts 300 ms later and times
     -- out waiting. A touch can be sent again; a delete would not be.
     it "doesn't mark a server dead when a server failure is followed by a wait timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsFailRetryDelay = 300 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsFailRetryDelay = 300 })
         [DelayMS 300 CloseConnection, MR "HD\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           touching <- async $ Client.touch client "key" 0
@@ -1893,7 +1893,7 @@ main = hspec $ do
     -- the server isn't marked dead. A touch can be sent again; a delete
     -- would not be.
     it "doesn't mark a server dead when retries clear a burst queued for its only connection" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerTimeout = 600 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerTimeout = 600 })
         (repeat (DelayMS 90 (MR "HD\r\n"))) $ \_ client -> do
           results <- mapConcurrently
             (\i -> try @MemcacheError (Client.touch client (C.pack (show i)) 0)) [1 .. 8 :: Int]
@@ -1912,7 +1912,7 @@ main = hspec $ do
         ([DelayMS 300 CloseConnection] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1930,7 +1930,7 @@ main = hspec $ do
         ([Noop] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1982,7 +1982,7 @@ main = hspec $ do
         , MR "CLIENT_ERROR unauthenticated\r\n", MR "CLIENT_ERROR authentication failure\r\n" ] $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsServerTimeout = 3000 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -2110,7 +2110,7 @@ main = hspec $ do
       -- attempt runs out of its 300 ms waiting for it, and the retry, 10 ms
       -- later, gets it.
       it ("retries " <> name <> " that ran out of time waiting for its connection") $
-        withServerAndClientOpts fastStaysDead [MR reply] $ \server client -> do
+        withServerAndClientOpts (oneConnection fastStaysDead) [MR reply] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> threadDelay 450000
@@ -2292,7 +2292,7 @@ main = hspec $ do
 
     it "closeAll closes a connection in use instead of handing it to a waiting thread" $
       withMockMemcached supportedVersion [Noop, Noop] $ \server -> do
-        s <- Server.newServerDefault Server.defaultServerOptions (mockServerSpec server)
+        s <- Server.newServerDefault (Client.optsServerOptions (oneConnection Client.def)) (mockServerSpec server)
         held <- newEmptyMVar
         release <- newEmptyMVar
         first <- async $ Server.withSocket s $ \c -> putMVar held c >> takeMVar release
@@ -2953,13 +2953,20 @@ main = hspec $ do
 
     it "have the documented values" $ do
       Client.defaultServerSpec `shouldBe` Client.ServerSpec "127.0.0.1" "11211" Client.NoAuth
-      serverFields Client.defaultServerOptions `shouldBe` (1, 1, 300)
-      optionFields Client.defaultOptions `shouldBe` (1, 200, 1500, 750, (1, 1, 300))
+      serverFields Client.defaultServerOptions `shouldBe` (4, 1, 300)
+      optionFields Client.defaultOptions `shouldBe` (1, 200, 1500, 750, (4, 1, 300))
 
     it "are the values def gives" $ do
       Client.defaultServerSpec `shouldBe` Client.def
       serverFields Client.defaultServerOptions `shouldBe` serverFields Client.def
       optionFields Client.defaultOptions `shouldBe` optionFields Client.def
+
+    it "let a client use four connections to a server at once" $
+      withServerAndClient [Noop] $ \server client -> do
+        [s] <- toList <$> Cluster.getServers client
+        fillPool s 4
+        -- Each connection checked the version as it opened.
+        mockRequests server `shouldReturn` replicate 4 "version\r\n"
 
   describe "clusters" $ do
     -- A server's sid hashes its host and port, so two servers can have the
@@ -4430,6 +4437,10 @@ main = hspec $ do
     fastFailover = Client.def { Client.optsFailRetryDelay = 10, Client.optsDeadRetryDelay = 60000 }
     -- One attempt per operation, and a server it marks dead is used again at once.
     oneAttempt = Client.def { Client.optsServerRetries = 0, Client.optsDeadRetryDelay = 0 }
+    -- A pool of one connection to each server, for tests in which a request
+    -- waits for the connection another holds.
+    oneConnection opts =
+      opts { Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 1 } }
     -- 300 keys, more than a batch holds: a batch of 256, then one of 44.
     batchKeys = [C.pack ("key" <> show i) | i <- [0 .. 299 :: Int]]
     -- Where each batch ended among the requests the mock received: the
