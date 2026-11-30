@@ -23,9 +23,9 @@ main = defaultMain
     ]
   , bgroup "request"
     [ bench "get" $ whnf getRequest key
-    , bench "set 100 B" $ whnf (storeRequest Set key (C.replicate 100 'v') 10 0) 0
-    , bench "set 64 KiB" $ whnf (storeRequest Set key (C.replicate 65536 'v') 10 0) 0
-    , bench "increment" $ whnf (arithmeticRequest Incr key 0 1 0) 0
+    , bench "set 100 B" $ whnf (storeRequest Set key (C.replicate 100 'v') 10 0) Nothing
+    , bench "set 64 KiB" $ whnf (storeRequest Set key (C.replicate 65536 'v') 10 0) Nothing
+    , bench "increment" $ whnf (arithmeticRequest Incr key 1 (Just (0, 0))) Nothing
     ]
   , bgroup "response"
     [ bench "cas" $ whnf responseCas valueResponse

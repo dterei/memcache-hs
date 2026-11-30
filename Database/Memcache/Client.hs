@@ -66,8 +66,8 @@ We support the following logic for handling failure in operations:
              failure before any of it was sent, such as a refused
              connection or a timeout while waiting for a free connection.
              That is 'increment', 'decrement', 'append', 'prepend', 'add',
-             'delete', and 'cas' and 'replace' with a version other than
-             @0@. Once such a request may have reached the server, a
+             'delete' and 'cas', and 'replace' with a version. Once such a
+             request may have reached the server, a
              failure is thrown, and the server is marked dead as if every
              attempt had failed: the server may have carried out the
              request, and a retry could apply it twice, or report failure
@@ -101,12 +101,15 @@ We support the following logic for handling failure in operations:
 Some of this behavior can be configured through the 'Options' data type. We
 also have the following concepts exposed by Memcached:
 
-  [@version@] Each value has a 'Version' associated with it. This is simply a
-              numeric, monotonically increasing value. The version field
-              allows for a primitive version of 'cas' to be implemented.
-              Operations that take a 'Version' only change a value whose
-              version matches it, except that a 'Version' of @0@ skips the
-              check.
+  [@version@] Each value has a 'Version' associated with it, a number that
+              changes each time the value is stored or changed. The version
+              field allows for a primitive version of 'cas' to be
+              implemented. 'cas' only changes a value whose version matches
+              the one given, and so do the operations that take a
+              @Maybe Version@ when given @Just@ one. memcached never matches
+              a version of @0@ in 'cas' and 'replace', though, and doesn't
+              check it in 'increment', 'decrement', 'append' and 'prepend'.
+              On a memcached started with @-C@, every version is @0@.
 
   [@expiration@] Each value pair has an 'Expiration' associated with it. Once
                  a value expires, it will no longer be returned from the cache
@@ -138,11 +141,9 @@ also have the following concepts exposed by Memcached:
                  then expires. 'increment' and 'decrement' create a missing
                  key with the 'Initial' value and return it, but the key
                  expires at once, so each call returns the 'Initial' value
-                 again. For those two, though, 'maxBound' isn't sent: it
-                 means that a missing key isn't created. For 'flush',
-                 memcached rejects such a time from 1.6.40 on, and 'flush'
-                 throws, flushing nothing; read as negative, the time
-                 flushes at once.
+                 again. For 'flush', memcached rejects such a time from
+                 1.6.40 on, and 'flush' throws, flushing nothing; read as
+                 negative, the time flushes at once.
 
   [@flags@] Each value can have a small amount of fixed metadata associated
             with it beyond the value itself, these are the 'Flags'.
@@ -380,7 +381,7 @@ touch c k e = do
 -- 'OpError' 'ErrValueTooLarge' before anything is sent, as it does in every
 -- operation that stores a value.
 set :: Client -> Key -> Value -> Flags -> Expiration -> IO Version
-set c k v f e = store c k v f e 0 Set "SET"
+set c k v f e = store c k v f e Nothing Set "SET"
 
 -- | Store many key-value pairs, as 'set' does, returning the new @Version@ of
 -- each, in the order given. Like 'getMany', the requests to each server are
@@ -419,12 +420,12 @@ setMany c items = do
 -- exist or the version match fails, @Nothing@ is returned. Use an expiration
 -- value of @0@ to store forever.
 --
--- A version of @0@ skips the check, so the value is stored unconditionally, as
--- with 'set'.
+-- A version of @0@ never matches, so on a memcached started with @-C@, where
+-- every version is @0@, nothing is stored.
 cas :: Client -> Key -> Value -> Flags -> Expiration -> Version -> IO (Maybe Version)
 cas c k v f e ver = do
   checkValue v
-  response <- resendUnlessVersioned ver c "SET" storeReplies k (\wire -> storeRequest Set wire v f e ver)
+  response <- keyedOpExpectingOnce c "SET" storeReplies k (\wire -> storeRequest Set wire v f e (Just ver))
   status <- responseStatus response
   case status of
     NoError -> return $ Just (responseCas response)
@@ -438,7 +439,7 @@ cas c k v f e ver = do
 add :: Client -> Key -> Value -> Flags -> Expiration -> IO (Maybe Version)
 add c k v f e = do
   checkValue v
-  response <- keyedOpExpectingOnce c "ADD" storeReplies k (\wire -> storeRequest Add wire v f e 0)
+  response <- keyedOpExpectingOnce c "ADD" storeReplies k (\wire -> storeRequest Add wire v f e Nothing)
   status <- responseStatus response
   case status of
     NoError -> return $ Just (responseCas response)
@@ -449,9 +450,10 @@ add c k v f e = do
 -- identifier. If the key doesn't already exist, then fail and return 'Nothing'.
 -- Use an expiration value of @0@ to store forever.
 --
--- A non-zero version must match the @Version@ of the key-value pair at the
--- server, otherwise 'Nothing' is returned. A version of @0@ skips the check.
-replace :: Client -> Key -> Value -> Flags -> Expiration -> Version -> IO (Maybe Version)
+-- A version given as @Just@ must match the @Version@ of the key-value pair at
+-- the server, otherwise 'Nothing' is returned. 'Nothing' skips the check, and
+-- @Just 0@ never matches.
+replace :: Client -> Key -> Value -> Flags -> Expiration -> Maybe Version -> IO (Maybe Version)
 replace c k v f e ver = do
   checkValue v
   response <- resendUnlessVersioned ver c "REPLACE" storeReplies k (\wire -> storeRequest Replace wire v f e ver)
@@ -463,7 +465,7 @@ replace c k v f e ver = do
     ErrItemNotStored -> return Nothing
     _ -> failResponse response "REPLACE"
 
-store :: Cluster -> Key -> Value -> Flags -> Expiration -> Version -> StoreMode -> String -> IO Version
+store :: Cluster -> Key -> Value -> Flags -> Expiration -> Maybe Version -> StoreMode -> String -> IO Version
 store c k v f e ver mode operation = do
   checkValue v
   response <- keyedOpExpecting c operation storeReplies k (\wire -> storeRequest mode wire v f e ver)
@@ -483,31 +485,33 @@ checkValue value = when (B.length value > maxValueLength) $ throwStatus ErrValue
 -- value and the @Version@ identifier of the key-value pair. Throws
 -- 'OpError' 'ErrValueNonNumeric' if the stored value isn't a number.
 --
--- If the key doesn't exist, it is created with the 'Initial' value, which is
--- returned without the delta applied. The expiration is only used for a key
--- created this way, and doesn't change the expiration of an existing key; use
--- @0@ for a created key that never expires. To leave a missing key missing
--- instead, pass an expiration of 'maxBound': nothing is created and 'Nothing'
--- is returned.
+-- Given an 'Initial' value and an 'Expiration', a missing key is created with
+-- the 'Initial' value, which is returned without the delta applied. The
+-- expiration is only used for a key created this way, and doesn't change the
+-- expiration of an existing key; use @0@ for a created key that never
+-- expires. Given 'Nothing', a missing key stays missing, and 'Nothing' is
+-- returned.
 --
--- A non-zero version must match the @Version@ of an existing key-value pair,
--- otherwise 'Nothing' is returned. A version of @0@ skips the check.
-increment :: Client -> Key -> Initial -> Delta -> Expiration -> Version -> IO (Maybe (Word64, Version))
-increment c k i d e ver = arithmetic c k i d e ver Incr "INCREMENT"
+-- A version given as @Just@ must match the @Version@ of an existing key-value
+-- pair, otherwise 'Nothing' is returned. 'Nothing' skips the check, and so
+-- does @Just 0@, as memcached doesn't check a version of @0@ here.
+increment :: Client -> Key -> Delta -> Maybe (Initial, Expiration) -> Maybe Version -> IO (Maybe (Word64, Version))
+increment c k d create ver = arithmetic c k d create ver Incr "INCREMENT"
 
 -- | Decrement a numeric value stored against a key, returning the decremented
 -- value and the @Version@ identifier of the key-value pair. Memcached doesn't
 -- decrement below @0@.
 --
--- Otherwise this behaves like 'increment': a missing key is created with the
--- 'Initial' value unless the expiration is 'maxBound', a version of @0@ skips
--- the check, and a non-numeric value throws 'OpError' 'ErrValueNonNumeric'.
-decrement :: Client -> Key -> Initial -> Delta -> Expiration -> Version -> IO (Maybe (Word64, Version))
-decrement c k i d e ver = arithmetic c k i d e ver Decr "DECREMENT"
+-- Otherwise this behaves like 'increment': a missing key is created only when
+-- given an 'Initial' value and an 'Expiration', a version is checked only when
+-- given as @Just@, and a non-numeric value throws 'OpError'
+-- 'ErrValueNonNumeric'.
+decrement :: Client -> Key -> Delta -> Maybe (Initial, Expiration) -> Maybe Version -> IO (Maybe (Word64, Version))
+decrement c k d create ver = arithmetic c k d create ver Decr "DECREMENT"
 
-arithmetic :: Cluster -> Key -> Initial -> Delta -> Expiration -> Version -> ArithMode -> String -> IO (Maybe (Word64, Version))
-arithmetic c k i d e ver mode operation = do
-  response <- keyedOpExpectingOnce c operation arithmeticReplies k (\wire -> arithmeticRequest mode wire i d e ver)
+arithmetic :: Cluster -> Key -> Delta -> Maybe (Initial, Expiration) -> Maybe Version -> ArithMode -> String -> IO (Maybe (Word64, Version))
+arithmetic c k d create ver mode operation = do
+  response <- keyedOpExpectingOnce c operation arithmeticReplies k (\wire -> arithmeticRequest mode wire d create ver)
   status <- responseStatus response
   case status of
     NoError -> return $ Just (responseNumber response, responseCas response)
@@ -520,29 +524,29 @@ arithmetic c k i d e ver mode operation = do
 -- identifier of the key-value pair when successful, or 'Nothing' if the key
 -- doesn't exist.
 --
--- A non-zero version must match the @Version@ of the key-value pair at the
--- server, otherwise 'Nothing' is returned. A version of @0@ skips the check.
+-- A version given as @Just@ must match the @Version@ of the key-value pair at
+-- the server, otherwise 'Nothing' is returned. 'Nothing' skips the check, and
+-- so does @Just 0@, as memcached doesn't check a version of @0@ here.
 --
 -- memcached 1.6.10 to 1.6.12 return the version given instead of the new one,
--- so @0@ if the check was skipped. Passing that @0@ back as a version skips
--- the check.
-append :: Client -> Key -> Value -> Version -> IO (Maybe Version)
+-- so @0@ if the check was skipped.
+append :: Client -> Key -> Value -> Maybe Version -> IO (Maybe Version)
 append c k v ver = modify c k v ver Append "APPEND"
 
 -- | Prepend a value to an existing key-value pair, returning the new @Version@
 -- identifier of the key-value pair when successful, or 'Nothing' if the key
 -- doesn't exist.
 --
--- A non-zero version must match the @Version@ of the key-value pair at the
--- server, otherwise 'Nothing' is returned. A version of @0@ skips the check.
+-- A version given as @Just@ must match the @Version@ of the key-value pair at
+-- the server, otherwise 'Nothing' is returned. 'Nothing' skips the check, and
+-- so does @Just 0@, as memcached doesn't check a version of @0@ here.
 --
 -- memcached 1.6.10 to 1.6.12 return the version given instead of the new one,
--- so @0@ if the check was skipped. Passing that @0@ back as a version skips
--- the check.
-prepend :: Client -> Key -> Value -> Version -> IO (Maybe Version)
+-- so @0@ if the check was skipped.
+prepend :: Client -> Key -> Value -> Maybe Version -> IO (Maybe Version)
 prepend c k v ver = modify c k v ver Prepend "PREPEND"
 
-modify :: Cluster -> Key -> Value -> Version -> StoreMode -> String -> IO (Maybe Version)
+modify :: Cluster -> Key -> Value -> Maybe Version -> StoreMode -> String -> IO (Maybe Version)
 modify c k v ver mode operation = do
   checkValue v
   response <- keyedOpExpectingOnce c operation storeReplies k (\wire -> modifyRequest mode wire v ver)
@@ -556,10 +560,10 @@ modify c k v ver mode operation = do
 
 -- | Delete a key, returning whether it was deleted.
 --
--- A non-zero version must match the @Version@ of the key-value pair at the
--- server, otherwise the key isn't deleted and 'False' is returned. A version
--- of @0@ deletes the key unconditionally.
-delete :: Client -> Key -> Version -> IO Bool
+-- A version given as @Just@ must match the @Version@ of the key-value pair at
+-- the server, otherwise the key isn't deleted and 'False' is returned.
+-- 'Nothing' deletes the key unconditionally.
+delete :: Client -> Key -> Maybe Version -> IO Bool
 delete c k ver = do
   response <- keyedOpExpectingOnce c "DELETE" deleteReplies k (`deleteRequest` ver)
   status <- responseStatus response
@@ -570,7 +574,7 @@ delete c k ver = do
     _ -> failResponse response "DELETE"
 
 -- | Delete many keys, pipelining the requests to each server as 'getMany'
--- does. The deletes are unconditional, like 'delete' with a version of @0@.
+-- does. The deletes are unconditional, like 'delete' with 'Nothing'.
 --
 -- As in 'getMany', each reply in a batch of up to 256 keys has its own
 -- 'optsServerTimeout', the first reply's also covering waiting for a
@@ -780,9 +784,9 @@ deleteReplies = ["HD", "OK", "NF", "EX"]
 -- again: it stores the same value. A store with one is sent once, as
 -- 'keyedOpExpectingOnce' describes: its success changes the item's version,
 -- so a second one would find it changed and report failure.
-resendUnlessVersioned :: Version -> Cluster -> String -> [ByteString] -> Key -> (WireKey -> ByteString) -> IO Response
-resendUnlessVersioned 0 = keyedOpExpecting
-resendUnlessVersioned _ = keyedOpExpectingOnce
+resendUnlessVersioned :: Maybe Version -> Cluster -> String -> [ByteString] -> Key -> (WireKey -> ByteString) -> IO Response
+resendUnlessVersioned Nothing = keyedOpExpecting
+resendUnlessVersioned (Just _) = keyedOpExpectingOnce
 
 -- | The value, flags and CAS version carried by a @VA@ response.
 valueResult :: Response -> (Value, Flags, Version)

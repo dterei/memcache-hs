@@ -73,7 +73,7 @@ main = do
       putStrLn (maybe "changed by someone else" (const "updated") updated)
 
   -- Create the counter as 1 if it is missing, otherwise add 1 to it.
-  visits <- M.increment mc "visits" 1 1 0 0
+  visits <- M.increment mc "visits" 1 (Just (1, 0)) Nothing
   print (fst <$> visits)
 
   M.quit mc
@@ -87,9 +87,10 @@ that resource-pool rejects, such as `soNumResources` smaller than
 `soNumStripes` with resource-pool 0.4 or later, when the client is created,
 and a [Unix socket](#unix-sockets) path too long for the system, when an
 operation connects to it.
-Operations that take a CAS `Version` skip the check when it is `0`.
-`increment` and `decrement` create a missing key with the given initial
-value, unless the expiration is `maxBound`. The
+Operations that take a `Maybe Version` send it when it is `Just`, and `cas`
+always sends its `Version`. On a memcached started with `-C`, every version
+is `0`, so `cas` never stores. `increment` and `decrement` create a missing
+key only when given an initial value and an expiration. The
 [`Database.Memcache.Client`](https://hackage.haskell.org/package/memcache/docs/Database-Memcache-Client.html)
 documentation covers every operation, along with the timeouts, retries and
 failover configured through `Options`.
@@ -111,8 +112,8 @@ using its connection, counts as a server failure, however long it waited
 first.
 
 A failed operation is retried, except that a request that mustn't be sent
-twice (`increment`, `decrement`, `append`, `prepend`, `add`, `delete`, and
-`cas` or `replace` with a version) isn't sent again once it may have reached
+twice (`increment`, `decrement`, `append`, `prepend`, `add`, `delete`, `cas`,
+and `replace` with a version) isn't sent again once it may have reached
 the server: the failure is thrown, and the server is marked dead. Other
 operations are retried after any failure, so the server may carry out their
 request twice. Set `optsServerRetries` to 0 for no retries.

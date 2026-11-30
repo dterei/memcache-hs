@@ -441,8 +441,8 @@ cmdQuit = "quit"
 cmdStats = "stats"
 cmdSet = "set"
 
-cas :: Version -> Builder
-cas n = if n == 0 then mempty else bytes " C" <> word64Dec n
+cas :: Maybe Version -> Builder
+cas = maybe mempty (\n -> bytes " C" <> word64Dec n)
 
 -- | Encode a get request for one key.
 getRequest :: WireKey -> ByteString
@@ -481,7 +481,7 @@ touchRequest key expiry = render (B.length (wireKey key)) $
 -- the value's bytes as commands. The operations in "Database.Memcache.Client"
 -- check the length before sending anything, but this encodes a value of any
 -- length.
-storeRequest :: StoreMode -> WireKey -> Value -> Flags -> Expiration -> Version -> ByteString
+storeRequest :: StoreMode -> WireKey -> Value -> Flags -> Expiration -> Maybe Version -> ByteString
 storeRequest mode key value flags expiry version = render (B.length (wireKey key) + B.length value) $
   bytes cmdMetaSet <> bytes " " <> bytes (wireKey key) <> bytes " " <> intDec (B.length value)
   <> bytes " F" <> word32Dec flags <> bytes " T" <> word32Dec expiry <> cas version
@@ -509,16 +509,15 @@ setManyRequest key value flags expiry opaque = render (B.length (wireKey key) + 
   <> bytes " M" <> bytes (storeMode Set) <> bytes (keyFlag key) <> bytes " c O" <> intDec opaque
   <> bytes crlf <> byteStringCopy value <> bytes crlf
 
--- | Encode an increment or decrement request. Unless the expiration is
--- 'maxBound', the request asks the server to create a missing key with the
--- initial value and that expiration.
-arithmeticRequest :: ArithMode -> WireKey -> Initial -> Delta -> Expiration -> Version -> ByteString
-arithmeticRequest mode key initial delta expiry version = render (B.length (wireKey key)) $
+-- | Encode an increment or decrement request. Given an initial value and an
+-- expiration, the request asks the server to create a missing key with them.
+arithmeticRequest :: ArithMode -> WireKey -> Delta -> Maybe (Initial, Expiration) -> Maybe Version -> ByteString
+arithmeticRequest mode key delta create version = render (B.length (wireKey key)) $
   bytes cmdMetaArith <> bytes " " <> bytes (keyArgs key) <> bytes " D" <> word64Dec delta
   <> cas version <> bytes " M" <> bytes (arithMode mode) <> bytes " v c"
-  <> (if expiry == maxBound
-        then mempty
-        else bytes " N" <> word32Dec expiry <> bytes " J" <> word64Dec initial)
+  <> (case create of
+        Nothing -> mempty
+        Just (initial, expiry) -> bytes " N" <> word32Dec expiry <> bytes " J" <> word64Dec initial)
   <> bytes crlf
 
 -- | Encode an append or prepend request.
@@ -533,15 +532,15 @@ arithmeticRequest mode key initial delta expiry version = render (B.length (wire
 -- the value's bytes as commands. The operations in "Database.Memcache.Client"
 -- check the length before sending anything, but this encodes a value of any
 -- length.
-modifyRequest :: StoreMode -> WireKey -> Value -> Version -> ByteString
+modifyRequest :: StoreMode -> WireKey -> Value -> Maybe Version -> ByteString
 modifyRequest mode key value version = render (B.length (wireKey key) + B.length value) $
   bytes cmdMetaSet <> bytes " " <> bytes (wireKey key) <> bytes " " <> intDec (B.length value)
   <> bytes " M" <> bytes (storeMode mode) <> bytes (keyFlag key) <> cas version <> bytes " c"
   <> bytes crlf <> byteStringCopy value <> bytes crlf
 
 -- | Encode a delete request.
-deleteRequest :: WireKey -> Version -> ByteString
-deleteRequest key 0 = cmdMetaDelete <> " " <> keyArgs key <> crlf
+deleteRequest :: WireKey -> Maybe Version -> ByteString
+deleteRequest key Nothing = cmdMetaDelete <> " " <> keyArgs key <> crlf
 deleteRequest key version = render (B.length (wireKey key)) $
   bytes cmdMetaDelete <> bytes " " <> bytes (keyArgs key) <> cas version <> bytes crlf
 
