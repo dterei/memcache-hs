@@ -145,7 +145,6 @@ test-suite spec
   build-depends:
     , base64-bytestring  >=1.2.1.0
     , directory
-    , hashable
     , hspec
     , memcache
     , network
