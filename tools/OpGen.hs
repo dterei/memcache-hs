@@ -86,7 +86,7 @@ main = do
     let step   = (quotum opts * 1000000) `quot` qps opts
         events = qps opts * time opts
 
-    -- global connection
+    -- one client, shared by every request unless --new-conns
     mc <- newMemcacheClient (server opts) (toEnum $ port opts)
 
     -- spawn all triggers with a delay to let scheduler handle

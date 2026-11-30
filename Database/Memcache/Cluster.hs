@@ -74,8 +74,8 @@ values from before the flush once it is used again.
 
 Versions before 0.5 compared a @hashable@ hash of the key with hashes of the
 servers. They sent keys to no more than two servers at a time, and the
-mapping could change with the @hashable@ version. That router is kept for
-one release, deprecated, as 'legacyServerForKey'.
+mapping could change with the @hashable@ version. 0.5.x kept that router,
+deprecated, as @legacyServerForKey@.
 
 With /n/ servers, upgrading moves all but about one key in /n/ to a
 different server, once: about half the keys with 2 servers, 70% with 3 and
@@ -91,37 +91,9 @@ old mapping stay on their servers, where failover can still find them, so
 you may want to flush the cache afterwards.
 
 The other way avoids the stale reads of a rolling deploy by switching in
-stages. Deploy each step to every instance before starting the next:
-
-1. Upgrade with @optsGetServerForKey = legacyServerForKey@. Keys stay where
-   they are, as long as the build uses the same @hashable@ version and
-   platform as before, and the servers come from 'newCluster' or from
-   ElastiCache discovery (see 'legacyServerForKey'). GHC warns that it is
-   deprecated, so a build with @-Werror@ also needs @-Wno-deprecations@.
-
-2. Add a second client for the same servers that uses 'ketamaServerForKey'.
-   Whenever a key is changed or deleted, also delete it through the second
-   client, unless both clients send it to the same server: compare the
-   'serverHost' and 'serverPort' of the servers their routers return for
-   the key.
-
-3. If a server was marked failed less than your longest expiry time ago,
-   flush the cache first. Then swap the two clients' routers. Every change
-   still deletes the key under the other mapping, so neither version reads a
-   stale copy of a key the other has changed or deleted.
-
-4. Once your longest expiry time has passed since step 3 was on every
-   instance, remove the second client. Until then, copies stored under the
-   old mapping can still be on a key's old server, where failover can find
-   them, and the second client's deletes keep them from going stale. If
-   some keys never expire, flush the cache instead of waiting, and then
-   remove the second client.
-
-The flush in step 3 removes copies that a failover stored on a key's new
-server before step 2 was on every instance. Step 2's deletes remove such a
-copy only when the key next changes. Counters and locks kept in memcached
-can't be moved this way: while instances use different mappings, they
-update them on different servers.
+stages with 0.5.x, as
+<https://hackage.haskell.org/package/memcache-0.5.1.0/docs/Database-Memcache-Cluster.html its documentation of this module>
+describes, and then upgrading from 0.5.x.
 
 'optsServerRetries' changed too. It now counts the retries after an
 operation's first attempt, where 0.4 counted the attempts, so a value of 1
@@ -137,7 +109,7 @@ module Database.Memcache.Cluster (
 
         -- * Routing
         -- | Routers for 'optsGetServerForKey', and 'isAlive' for writing one.
-        ketamaServerForKey, isAlive, legacyServerForKey,
+        ketamaServerForKey, isAlive,
 
         -- * Operations
         Retries, keyedOp, keyedOpExpecting, keyedOpExpectingOnce, keyedBatchOp,
@@ -160,7 +132,6 @@ import           Data.ByteString          (ByteString)
 import qualified Data.ByteString          as B
 import qualified Data.ByteString.Char8    as C
 import           Data.Default
-import           Data.Hashable            (hash)
 import           Data.IORef
 import           Data.List                (find, sortOn)
 import           Data.Maybe               (isJust)
@@ -207,8 +178,8 @@ data Options = Options {
         -- connection, connecting, authenticating or checking the server's
         -- version, or on finding that the server has closed or reset the
         -- connection, or that bytes from the server are already waiting on
-        -- it. Those are @increment@, @decrement@, @append@, @prepend@, @add@
-        -- and @delete@, and @cas@ and @replace@ with a version other than 0.
+        -- it. Those are @increment@, @decrement@, @append@, @prepend@, @add@,
+        -- @delete@ and @cas@, and @replace@ with a version.
         -- Once the request may have reached the server, a failure such as a
         -- timeout, a network error, the server closing the connection, a
         -- reply that can't be read or a @SERVER_ERROR@ that names no status
@@ -223,7 +194,7 @@ data Options = Options {
         --
         -- Every other operation is retried after any failure, so the server
         -- may carry out its request more than once: gets, @touch@, @set@,
-        -- @cas@ and @replace@ with version 0, the batches of @getMany@,
+        -- @replace@ without a version, the batches of @getMany@,
         -- @setMany@ and @deleteMany@, @flush@, @stats@ and @version@, and
         -- the operations of 'keyedOp', 'anyOp', 'allOp' and 'allOp''. Sent
         -- again, these leave the same data and get an answer as true as the
@@ -263,9 +234,9 @@ data Options = Options {
         -- about /n/ + 1 times this per attempt, as /n/ single requests would.
         -- The batch keeps its connection all the while. Other requests to the
         -- server then wait for a free one if its pool has no other (it holds
-        -- one by default; see 'soNumResources'), and those that run out of
-        -- time waiting throw v'Timeout' without marking the server down, as
-        -- below.
+        -- up to four by default; see 'soNumResources'), and those that run
+        -- out of time waiting throw v'Timeout' without marking the server
+        -- down, as below.
         --
         -- An attempt that runs out of time while it is still waiting for a
         -- free connection never reached the server. It is retried like any
@@ -454,35 +425,6 @@ withRing servers = (servers, Ketama.ring (map named (V.toList servers)))
     hostBytes path@('/' : _) = C.pack path
     hostBytes host = utf8 host
     utf8 = T.encodeUtf8 . T.pack
-
--- | The router of versions before 0.5. It is kept for one release, so that
--- a fleet can switch to 'ketamaServerForKey' in stages (see the module
--- description).
---
--- Like those versions, it sends a key to the live server with the lowest
--- @sid@ if that @sid@ is below the key's @hashable@ hash, and otherwise to
--- the live server with the highest @sid@. It gives the same server as 0.4
--- only when built with the same @hashable@ version on the same platform, as
--- @hashable@'s hashes can differ between them. 0.4 also kept the servers of
--- 'newCluster' and of ElastiCache discovery sorted by @sid@, but searched
--- servers given to 'setServers' in the order given, so for those this
--- router can choose a different server than 0.4 did.
-legacyServerForKey :: Cluster -> Key -> IO (Maybe Server)
-legacyServerForKey c k = do
-    servers' <- aliveServers c
-    -- 0.4 kept the servers sorted by sid, and sent the key to the first one
-    -- whose sid is below its hash, or else to the last one: so to the first
-    -- server with the lowest sid, if that is below the hash, or else to the
-    -- last one with the highest. The servers are no longer sorted, so find
-    -- those two, in one pass each.
-    let lowest = V.foldl1' (\s s' -> if sid s' < sid s then s' else s) servers'
-        highest = V.foldl1' (\s s' -> if sid s' >= sid s then s' else s) servers'
-    return $ if V.null servers'
-        then Nothing
-        else Just $ if sid lowest < hash k then lowest else highest
-{-# DEPRECATED legacyServerForKey "It sends keys to no more than two servers \
-    \at a time. Use ketamaServerForKey, the default; this will be removed in \
-    \the next major version." #-}
 
 -- | Whether a request can be sent again after a failure that may have come
 -- after the server received it.

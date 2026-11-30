@@ -83,7 +83,8 @@ common shared
 
 library
   import:           shared
-  hs-source-dirs:   .
+  -- internal: hidden modules that the spec suite compiles too, to test them.
+  hs-source-dirs:   . internal
   exposed-modules:
     Database.Memcache.Auth
     Database.Memcache.Client
@@ -96,6 +97,7 @@ library
     Database.Memcache.Types
 
   other-modules:
+    Database.Memcache.Lookup
     Database.Memcache.Timeout
     Database.Memcache.Types.Authentication
     Database.Memcache.Types.Cluster
@@ -131,9 +133,10 @@ library
 test-suite spec
   import:           shared
   type:             exitcode-stdio-1.0
-  hs-source-dirs:   test
+  hs-source-dirs:   test internal
   main-is:          Spec.hs
   other-modules:
+    Database.Memcache.Lookup
     FileLimit
     KetamaVectors
     MockServer
@@ -145,7 +148,6 @@ test-suite spec
   build-depends:
     , base64-bytestring  >=1.2.1.0
     , directory
-    , hashable
     , hspec
     , memcache
     , network

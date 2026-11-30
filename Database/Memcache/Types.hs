@@ -39,12 +39,9 @@ type Delta      = Word64
 --
 -- memcached takes an expiration as a signed 32-bit number, so the latest Unix
 -- time it takes is @2147483647@ (2^31 - 1), 03:14:07 UTC on 19 January 2038:
--- use that or less. This client sends @2147483648@ or more as it is, except
--- that 'Database.Memcache.Client.increment' and
--- 'Database.Memcache.Client.decrement' take 'maxBound' to mean that a missing
--- key isn't created, and don't send it. memcached 1.6.45 and later (1.6.40
--- for 'Database.Memcache.Client.flush') reject such a number with
--- @CLIENT_ERROR@, which the operation throws as
+-- use that or less. This client sends @2147483648@ or more as it is.
+-- memcached 1.6.45 and later (1.6.40 for 'Database.Memcache.Client.flush')
+-- reject such a number with @CLIENT_ERROR@, which the operation throws as
 -- v'Database.Memcache.Errors.ProtocolError'
 -- 'Database.Memcache.Errors.BadCommand', having changed nothing. Earlier
 -- releases do the same on a 32-bit system, but on a 64-bit one read such a
@@ -54,8 +51,8 @@ type Delta      = Word64
 type Expiration = Word32
 -- | Application-defined value flags.
 type Flags      = Word32
--- | CAS version associated with a value. Operations that take a version skip
--- the CAS check when it is @0@.
+-- | CAS version associated with a value. On a memcached started with @-C@,
+-- every version is @0@.
 type Version    = Word64
 
 -- | Status reported by a Memcached operation.

@@ -17,6 +17,7 @@ module Database.Memcache.Types.Server (
         Server(..), Slot
     ) where
 
+import           Database.Memcache.Lookup       (Lookup)
 import           Database.Memcache.Socket       (Connection)
 import           Database.Memcache.Types        (Authentication)
 
@@ -30,9 +31,7 @@ import           Network.Socket                 (HostName, ServiceName)
 data Server = Server {
         -- | Hash of the server's host and port. The 'Eq' and 'Ord' instances
         -- compare it first, and then the host and port, so two servers whose
-        -- hashes collide are still different servers. Only the deprecated
-        -- @legacyServerForKey@ routes keys by this value; see
-        -- "Database.Memcache.Cluster".
+        -- hashes collide are still different servers.
         sid    :: {-# UNPACK #-} !Int,
         -- | Connection pool to server. It holds slots rather than
         -- connections, so that waiting for a free slot is all a request does
@@ -54,7 +53,10 @@ data Server = Server {
         -- so that a timeout can tell an attempt still waiting for a slot,
         -- which never reached the server, from one that has taken a slot.
         -- 'Nothing' on the server itself.
-        slotTaken :: Maybe (IORef Bool)
+        slotTaken :: Maybe (IORef Bool),
+        -- | The server's host lookup, while one runs. New connections wait
+        -- for it rather than start another.
+        hostLookup :: Lookup
     }
 
 -- | A place in a server's pool for one connection, which @withSocket@ opens

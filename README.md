@@ -73,7 +73,7 @@ main = do
       putStrLn (maybe "changed by someone else" (const "updated") updated)
 
   -- Create the counter as 1 if it is missing, otherwise add 1 to it.
-  visits <- M.increment mc "visits" 1 1 0 0
+  visits <- M.increment mc "visits" 1 (Just (1, 0)) Nothing
   print (fst <$> visits)
 
   M.quit mc
@@ -87,9 +87,10 @@ that resource-pool rejects, such as `soNumResources` smaller than
 `soNumStripes` with resource-pool 0.4 or later, when the client is created,
 and a [Unix socket](#unix-sockets) path too long for the system, when an
 operation connects to it.
-Operations that take a CAS `Version` skip the check when it is `0`.
-`increment` and `decrement` create a missing key with the given initial
-value, unless the expiration is `maxBound`. The
+Operations that take a `Maybe Version` send it when it is `Just`, and `cas`
+always sends its `Version`. On a memcached started with `-C`, every version
+is `0`, so `cas` never stores. `increment` and `decrement` create a missing
+key only when given an initial value and an expiration. The
 [`Database.Memcache.Client`](https://hackage.haskell.org/package/memcache/docs/Database-Memcache-Client.html)
 documentation covers every operation, along with the timeouts, retries and
 failover configured through `Options`.
@@ -100,8 +101,8 @@ requests. A client created for each request opens a new connection to every
 server it uses (and authenticates, if credentials are set) every time.
 `M.withClient` closes a client's connections when an action ends, so use it
 around your whole program, a worker or a test, not around single requests.
-Each server's pool holds one connection by default, so concurrent requests to
-the same server wait for each other; see
+Each server's pool holds up to four connections by default, so more concurrent
+requests than that to the same server wait for a free one; see
 [Architecture Notes](#architecture-notes) to allow more. The wait counts
 towards each attempt's `optsTimeout`. An attempt that runs out of time
 while still waiting is retried like any failed attempt, but if it was the last
@@ -111,8 +112,8 @@ using its connection, counts as a server failure, however long it waited
 first.
 
 A failed operation is retried, except that a request that mustn't be sent
-twice (`increment`, `decrement`, `append`, `prepend`, `add`, `delete`, and
-`cas` or `replace` with a version) isn't sent again once it may have reached
+twice (`increment`, `decrement`, `append`, `prepend`, `add`, `delete`, `cas`,
+and `replace` with a version) isn't sent again once it may have reached
 the server: the failure is thrown, and the server is marked dead. Other
 operations are retried after any failure, so the server may carry out their
 request twice. Set `optsServerRetries` to 0 for no retries.
@@ -243,13 +244,14 @@ While old and new versions run side by side, as in a rolling deploy, they read
 and write a moved key on different servers. One can then read a stale copy of
 a key that the other has changed or deleted, until the copy expires. To avoid
 that, either switch every instance at once, at a quiet time, optionally
-flushing the cache afterwards, or switch in stages, deploying each step to
-every instance before starting the next:
+flushing the cache afterwards, or switch in stages with 0.5.x, the last
+version with 0.4's router, deploying each step to every instance before
+starting the next:
 
-1. Upgrade with `optsGetServerForKey = legacyServerForKey`, 0.4's router,
-   now deprecated, from `Database.Memcache.Cluster`. Keys stay where they
-   are, as long as the build uses the same `hashable` version and platform
-   as before. With `-Werror`, also pass `-Wno-deprecations`.
+1. Upgrade to 0.5.x with `optsGetServerForKey = legacyServerForKey`, 0.4's
+   router, deprecated there, from `Database.Memcache.Cluster`. Keys stay
+   where they are, as long as the build uses the same `hashable` version and
+   platform as before. With `-Werror`, also pass `-Wno-deprecations`.
 2. Add a second client for the same servers that uses `ketamaServerForKey`.
    Whenever a key is changed or deleted, also delete it through that client,
    unless both clients send it to the same server.
@@ -258,9 +260,10 @@ every instance before starting the next:
 4. Once your longest expiry time has passed since step 3 was on every
    instance, remove the second client. If some keys never expire, flush the
    cache instead of waiting, and then remove the second client.
+5. Upgrade from 0.5.x.
 
-The
-[`Database.Memcache.Cluster`](https://hackage.haskell.org/package/memcache/docs/Database-Memcache-Cluster.html)
+The 0.5.1.0
+[`Database.Memcache.Cluster`](https://hackage.haskell.org/package/memcache-0.5.1.0/docs/Database-Memcache-Cluster.html)
 documentation has the details.
 
 `optsServerRetries` changed too. It now counts the retries after an
@@ -302,15 +305,15 @@ the batch stands for would: the first reply's also covers waiting for a
 connection and sending the batch, and each later reply's starts once the reply
 before it has been read. So a server that sends each reply just in time can
 hold a batch of n requests for about n + 1 timeouts per attempt. Meanwhile the
-batch keeps its connection, so with the default pool of one connection (see
-below), other requests to that server wait for it, and those that run out of
-time waiting throw `Timeout` without marking the server down.
+batch keeps its connection, so once every connection in the pool (see below)
+is in use, other requests to that server wait for one, and those that run out
+of time waiting throw `Timeout` without marking the server down.
 
-By default each server's pool holds a single connection
-(`soNumResources = 1`), so concurrent operations against the same server wait
-for each other. Raising `soNumResources` in the `ServerOptions` set through
-`optsServerOptions` allows concurrent operations without requiring a separate
-pool implementation.
+By default each server's pool holds up to four connections
+(`soNumResources = 4`), so up to four operations against the same server run
+at once, and others wait for a free connection. Raising `soNumResources` in
+the `ServerOptions` set through `optsServerOptions` allows more concurrent
+operations without requiring a separate pool implementation.
 
 Either way, a pool is fine for now.
 

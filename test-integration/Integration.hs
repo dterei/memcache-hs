@@ -62,6 +62,7 @@ main = do
           describe "Unix socket" $ unixSocketSpecs path
           describe "server out of memory" $ outOfMemorySpecs fullPort
           describe "server with a 256 MiB item size limit" $ largeItemSpecs path
+          describe "server without CAS" $ noCasSpecs path
           describe "ElastiCache discovery" $ elastiCacheSpecs port
 
 integrationSpecs :: Int -> Spec
@@ -84,7 +85,7 @@ integrationSpecs port = beforeAll (newClient port) $ do
 
     M.add client key "two" 0 0 `shouldReturn` Nothing
 
-    M.replace client "integration-no-replace" "two" 0 0 0 `shouldReturn` Nothing
+    M.replace client "integration-no-replace" "two" 0 0 Nothing `shouldReturn` Nothing
 
   it "updates values with CAS" $ \client -> do
     old <- M.set client "integration-cas" "old" 0 0
@@ -97,8 +98,8 @@ integrationSpecs port = beforeAll (newClient port) $ do
   it "deletes values" $ \client -> do
     _ <- M.set client "integration-delete" "value" 0 0
 
-    M.delete client "integration-delete" 0 `shouldReturn` True
-    M.delete client "integration-delete" 0 `shouldReturn` False
+    M.delete client "integration-delete" Nothing `shouldReturn` True
+    M.delete client "integration-delete" Nothing `shouldReturn` False
 
   it "touches and gets with expiry" $ \client -> do
     _ <- M.set client "integration-touch" "value" 0 0
@@ -176,7 +177,7 @@ integrationSpecs port = beforeAll (newClient port) $ do
     -- the request sent it as base64. Echoed, "integration-x\ny" would end its
     -- reply line at the newline and pass for "integration-x".
     let keys = ["integration-incr-many", "integration incr many", "integration-x\ny"]
-    created <- mapM (\key -> M.increment client key 5 1 0 0) keys
+    created <- mapM (\key -> M.increment client key 1 (Just (5, 0)) Nothing) keys
     map (fmap fst) created `shouldBe` replicate 3 (Just 5)
     plain <- M.set client "integration-x" "plain" 0 0
     M.getMany client (keys ++ ["integration-x"]) `shouldReturn`
@@ -187,31 +188,31 @@ integrationSpecs port = beforeAll (newClient port) $ do
     -- An append replaces the item, and memcached then echoes an encoded key raw.
     let keys = ["integration-append-many", "integration append many"]
     forM_ keys $ \key -> M.set client key "x" 0 0
-    appended <- mapM (\key -> M.append client key "y" 0) keys
+    appended <- mapM (\key -> M.append client key "y" Nothing) keys
     appended `shouldSatisfy` all isJust
     M.getMany client keys `shouldReturn`
       [(key, ("xy", 0, version)) | (key, Just version) <- zip keys appended]
 
   it "increments and decrements counters" $ \client -> do
-    _ <- M.delete client "integration-counter" 0
-    incremented <- M.increment client "integration-counter" 10 2 0 0
+    _ <- M.delete client "integration-counter" Nothing
+    incremented <- M.increment client "integration-counter" 2 (Just (10, 0)) Nothing
     incremented `shouldSatisfy` maybe False ((== 10) . fst)
 
-    decremented <- M.decrement client "integration-counter" 0 3 0 0
+    decremented <- M.decrement client "integration-counter" 3 (Just (0, 0)) Nothing
     decremented `shouldSatisfy` isJust
 
   it "reads the largest counter and flags values" $ \client -> do
     _ <- M.set client "integration-max" "18446744073709551614" maxBound 0
-    fmap fst <$> M.increment client "integration-max" 0 1 0 0 `shouldReturn` Just maxBound
+    fmap fst <$> M.increment client "integration-max" 1 (Just (0, 0)) Nothing `shouldReturn` Just maxBound
     result <- M.get client "integration-max"
     fmap (\(_, flags, _) -> flags) result `shouldBe` Just maxBound
 
   it "appends and prepends" $ \client -> do
     cas <- M.set client "integration-modify" "middle" 0 0
-    appended <- M.append client "integration-modify" "-end" cas
+    appended <- M.append client "integration-modify" "-end" (Just cas)
     appended `shouldSatisfy` isJust
 
-    prepended <- M.prepend client "integration-modify" "start-" 0
+    prepended <- M.prepend client "integration-modify" "start-" Nothing
     prepended `shouldSatisfy` isJust
 
     result <- M.get client "integration-modify"
@@ -219,20 +220,20 @@ integrationSpecs port = beforeAll (newClient port) $ do
 
   it "appends and prepends only when the key exists and the CAS matches" $ \client -> do
     old <- M.set client "integration-modify-cas" "middle" 0 0
-    Just appended <- M.append client "integration-modify-cas" "-end" old
-    M.append client "integration-modify-cas" "-stale" old `shouldReturn` Nothing
+    Just appended <- M.append client "integration-modify-cas" "-end" (Just old)
+    M.append client "integration-modify-cas" "-stale" (Just old) `shouldReturn` Nothing
 
-    Just prepended <- M.prepend client "integration-modify-cas" "start-" appended
-    M.prepend client "integration-modify-cas" "stale-" old `shouldReturn` Nothing
+    Just prepended <- M.prepend client "integration-modify-cas" "start-" (Just appended)
+    M.prepend client "integration-modify-cas" "stale-" (Just old) `shouldReturn` Nothing
 
     M.get client "integration-modify-cas" `shouldReturn` Just ("start-middle-end", 0, prepended)
 
-    M.append client "integration-no-modify" "-end" old `shouldReturn` Nothing
-    M.prepend client "integration-no-modify" "start-" old `shouldReturn` Nothing
+    M.append client "integration-no-modify" "-end" (Just old) `shouldReturn` Nothing
+    M.prepend client "integration-no-modify" "start-" (Just old) `shouldReturn` Nothing
 
   it "modifies encoded keys" $ \client -> do
     _ <- M.set client "integration modify key" "middle" 0 0
-    _ <- M.append client "integration modify key" "-end" 0
+    _ <- M.append client "integration modify key" "-end" Nothing
     result <- M.get client "integration modify key"
     fmap first result `shouldBe` Just "middle-end"
 
@@ -429,7 +430,7 @@ restartSpecs executable = do
     withMemcachedOn executable [] port $ do
       other <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth] M.def
       _ <- M.set other "integration-restart-counter" "5" 0 0
-      fmap fst <$> M.increment client "integration-restart-counter" 0 1 0 0 `shouldReturn` Just 6
+      fmap fst <$> M.increment client "integration-restart-counter" 1 (Just (0, 0)) Nothing `shouldReturn` Just 6
       readIORef (Server.failed server) `shouldReturn` 0
       fmap first <$> M.get other "integration-restart-counter" `shouldReturn` Just "6"
 
@@ -440,7 +441,7 @@ pausedSpecs :: FilePath -> Spec
 pausedSpecs executable = do
   it "doesn't send an increment again after its reply times out" $
     withPaused "integration-paused-counter" (Just "0") "incr_hits"
-      (\client key -> void (M.increment client key 0 1 0 0)) (Just "1")
+      (\client key -> void (M.increment client key 1 (Just (0, 0)) Nothing)) (Just "1")
 
   it "doesn't send an add again after its reply times out" $
     withPaused "integration-paused-add" Nothing "cmd_set"
@@ -568,7 +569,7 @@ outOfMemorySpecs port =
     mapM_ (M.setMany client . batch) [0 .. 199 :: Int] `shouldThrow` (== M.OpError M.ErrOutOfMemory)
     -- The counter needs as much memory as one of the values, so there is none
     -- left for it either: memcached replies "Out of memory allocating new item".
-    M.increment client "integration-counter" 0 1 0 0 `shouldThrow` (== M.OpError M.ErrOutOfMemory)
+    M.increment client "integration-counter" 1 (Just (0, 0)) Nothing `shouldThrow` (== M.OpError M.ErrOutOfMemory)
     fmap first <$> M.get client "integration-fill-0" `shouldReturn` Just "x"
 
 -- | Tests against a memcached started with -I 256m, which stores values over
@@ -588,6 +589,24 @@ largeItemSpecs executable =
       M.get client key `shouldReturn` Just (value, 5, version)
       M.gat client key 0 `shouldReturn` Just (value, 5, version)
       M.getMany client [key] `shouldReturn` [(key, (value, 5, version))]
+      M.quit client
+
+-- | Tests against a memcached started with -C, which gives every value
+-- version 0.
+noCasSpecs :: FilePath -> Spec
+noCasSpecs executable =
+  it "doesn't store a cas or replace with the version 0 that get returns" $
+    withMemcached executable ["-C"] $ \port -> do
+      -- Not newClient, which flushes: without CAS, a flush also hides values
+      -- stored later in the same second.
+      client <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth] M.def
+      let key = "integration-no-cas"
+      _ <- M.set client key "old" 0 0
+      Just (_, _, version) <- M.get client key
+      version `shouldBe` 0
+      M.cas client key "new" 0 0 version `shouldReturn` Nothing
+      M.replace client key "new" 0 0 (Just version) `shouldReturn` Nothing
+      M.get client key `shouldReturn` Just ("old", 0, 0)
       M.quit client
 
 -- | ElastiCache discovery against plain memcached, which has no config

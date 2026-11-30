@@ -11,6 +11,7 @@ import qualified Database.Memcache.Cluster as Cluster
 import qualified Database.Memcache.ElastiCacheClient as EC
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Errors  as E
+import           Database.Memcache.Lookup  (addressesOf, newLookup)
 import qualified Database.Memcache.Server  as Server
 import           Database.Memcache.Socket
 import           Database.Memcache.Types   (ServerSpec (..), parseServerSpec)
@@ -55,7 +56,7 @@ main = hspec $ do
       fmap wireKey (encodeKey "a b") `shouldBe` Right (Base64.encode "a b")
 
     it "terminates arithmetic commands" $
-      arithmeticRequest Incr (wire "counter") 0 1 maxBound 0 `shouldSatisfy` C.isSuffixOf "\r\n"
+      arithmeticRequest Incr (wire "counter") 1 Nothing Nothing `shouldSatisfy` C.isSuffixOf "\r\n"
 
     it "validates encoded key length" $
       encodeKey (C.replicate 251 'a') `shouldSatisfy` isLeft
@@ -101,9 +102,9 @@ main = hspec $ do
           , oneLine (getManyRequest w 7)
           , oneLine (gatRequest w 30)
           , oneLine (touchRequest w 30)
-          , oneLine (deleteRequest w 7)
+          , oneLine (deleteRequest w (Just 7))
           , oneLine (deleteManyRequest w 7)
-          , oneLine (arithmeticRequest Incr w 1 2 30 7)
+          , oneLine (arithmeticRequest Incr w 2 (Just (1, 30)) (Just 7))
           ]
 
     prop "encodes batch requests as the single-key request plus an opaque" $
@@ -114,8 +115,8 @@ main = hspec $ do
           Right w -> conjoin
             [ getManyRequest w opaque === addFlags (" q O" <> C.pack (show opaque)) (getRequest w)
             , setManyRequest w value flags expiry opaque
-                === addFlags (" O" <> C.pack (show opaque)) (storeRequest Set w value flags expiry 0)
-            , deleteManyRequest w opaque === addFlags (" O" <> C.pack (show opaque)) (deleteRequest w 0)
+                === addFlags (" O" <> C.pack (show opaque)) (storeRequest Set w value flags expiry Nothing)
+            , deleteManyRequest w opaque === addFlags (" O" <> C.pack (show opaque)) (deleteRequest w Nothing)
             ]
 
     it "rejects over-long keys without contacting the server" $
@@ -133,7 +134,7 @@ main = hspec $ do
       getManyRequest (wire "key") 3 `shouldBe` "mg key v f c q O3\r\n"
       gatRequest (wire "key") 30 `shouldBe` "mg key v f c T30\r\n"
       touchRequest (wire "key") 30 `shouldBe` "mg key T30 c\r\n"
-      deleteRequest (wire "key") 9 `shouldBe` "md key C9\r\n"
+      deleteRequest (wire "key") (Just 9) `shouldBe` "md key C9\r\n"
       deleteManyRequest (wire "key") 3 `shouldBe` "md key O3\r\n"
       flushRequest Nothing `shouldBe` "flush_all\r\n"
       flushRequest (Just 30) `shouldBe` "flush_all 30\r\n"
@@ -147,44 +148,54 @@ main = hspec $ do
     it "flags encoded keys on every keyed request" $ do
       let encoded = Base64.encode "a b"
       getRequest (wire "a b") `shouldBe` "mg " <> encoded <> " b v f c\r\n"
-      deleteRequest (wire "a b") 0 `shouldBe` "md " <> encoded <> " b\r\n"
-      modifyRequest Append (wire "a b") "x" 0 `shouldBe` "ms " <> encoded <> " 1 MA b c\r\nx\r\n"
+      deleteRequest (wire "a b") Nothing `shouldBe` "md " <> encoded <> " b\r\n"
+      modifyRequest Append (wire "a b") "x" Nothing `shouldBe` "ms " <> encoded <> " 1 MA b c\r\nx\r\n"
       getManyRequest (wire "a b") 0 `shouldBe` "mg " <> encoded <> " b v f c q O0\r\n"
       setManyRequest (wire "a b") "x" 0 0 0 `shouldBe` "ms " <> encoded <> " 1 F0 T0 MS b c O0\r\nx\r\n"
       deleteManyRequest (wire "a b") 0 `shouldBe` "md " <> encoded <> " b O0\r\n"
 
     it "places the binary-key flag after the data length" $
-       storeRequest Set (wire "a b") "value" 3 20 0
+       storeRequest Set (wire "a b") "value" 3 20 Nothing
          `shouldBe` "ms " <> Base64.encode "a b" <> " 5 F3 T20 MS b c\r\nvalue\r\n"
 
     it "encodes store modes and CAS" $ do
-      storeRequest Add (wire "key") "v" 1 2 0 `shouldBe` "ms key 1 F1 T2 ME c\r\nv\r\n"
-      storeRequest Replace (wire "key") "v" 1 2 5 `shouldBe` "ms key 1 F1 T2 C5 MR c\r\nv\r\n"
-      modifyRequest Append (wire "key") "xyz" 5 `shouldBe` "ms key 3 MA C5 c\r\nxyz\r\n"
-      modifyRequest Prepend (wire "key") "xyz" 0 `shouldBe` "ms key 3 MP c\r\nxyz\r\n"
+      storeRequest Add (wire "key") "v" 1 2 Nothing `shouldBe` "ms key 1 F1 T2 ME c\r\nv\r\n"
+      storeRequest Replace (wire "key") "v" 1 2 (Just 5) `shouldBe` "ms key 1 F1 T2 C5 MR c\r\nv\r\n"
+      modifyRequest Append (wire "key") "xyz" (Just 5) `shouldBe` "ms key 3 MA C5 c\r\nxyz\r\n"
+      modifyRequest Prepend (wire "key") "xyz" Nothing `shouldBe` "ms key 3 MP c\r\nxyz\r\n"
       setManyRequest (wire "key") "v" 1 2 5 `shouldBe` "ms key 1 F1 T2 MS c O5\r\nv\r\n"
 
     it "encodes arithmetic with auto-creation" $
-      arithmeticRequest Decr (wire "n") 10 2 60 7 `shouldBe` "ma n D2 C7 MD v c N60 J10\r\n"
+      arithmeticRequest Decr (wire "n") 2 (Just (10, 60)) (Just 7) `shouldBe` "ma n D2 C7 MD v c N60 J10\r\n"
 
-    it "omits arithmetic defaults at the maximum expiration" $
-      arithmeticRequest Incr (wire "key") 0 1 maxBound 0
+    it "encodes arithmetic without auto-creation" $
+      arithmeticRequest Incr (wire "key") 1 Nothing Nothing
       `shouldBe` "ma key D1 MI v c\r\n"
 
-    it "omits zero CAS values" $
-      storeRequest Set (wire "key") "v" 0 0 0 `shouldBe` "ms key 1 F0 T0 MS c\r\nv\r\n"
+    it "sends the maximum expiration for arithmetic auto-creation" $
+      arithmeticRequest Incr (wire "key") 1 (Just (0, maxBound)) Nothing
+      `shouldBe` "ma key D1 MI v c N4294967295 J0\r\n"
+
+    it "omits an absent CAS" $
+      storeRequest Set (wire "key") "v" 0 0 Nothing `shouldBe` "ms key 1 F0 T0 MS c\r\nv\r\n"
+
+    it "sends a CAS of zero" $ do
+      storeRequest Set (wire "key") "v" 0 0 (Just 0) `shouldBe` "ms key 1 F0 T0 C0 MS c\r\nv\r\n"
+      modifyRequest Append (wire "key") "v" (Just 0) `shouldBe` "ms key 1 MA C0 c\r\nv\r\n"
+      arithmeticRequest Incr (wire "key") 1 Nothing (Just 0) `shouldBe` "ma key D1 C0 MI v c\r\n"
+      deleteRequest (wire "key") (Just 0) `shouldBe` "md key C0\r\n"
 
     -- Most encoders write into a single buffer for speed; check them all
     -- against the plainest possible spelling of each request.
     prop "encodes every request as the concatenation of its pieces" $
       forAll wireKeyGen $ \key ->
       forAll requestValueGen $ \value ->
-      forAll ((,,) <$> numberGen <*> numberGen <*> numberGen) $ \(flags, expiry, version) ->
-      forAll ((,,) <$> numberGen <*> numberGen <*> numberGen) $ \(initial, delta, opaque) ->
+      forAll ((,,) <$> numberGen <*> numberGen <*> liftArbitrary numberGen) $ \(flags, expiry, version) ->
+      forAll ((,,) <$> liftArbitrary ((,) <$> numberGen <*> numberGen) <*> numberGen <*> numberGen) $ \(create, delta, opaque) ->
       forAll ((,) <$> elements [Set, Add, Replace, Append, Prepend] <*> elements [Incr, Decr]) $ \(mode, arith) ->
         let keyArgs = wireKey key <> binaryFlag key
             binaryFlag k = if wireB64 k then " b" else ""
-            casArg n = if n == 0 then "" else " C" <> decimal n
+            casArg = maybe "" (\n -> " C" <> decimal n)
             decimal :: Show a => a -> B.ByteString
             decimal = C.pack . show
             modeLetter m = case m of
@@ -212,9 +223,9 @@ main = hspec $ do
           , modifyRequest mode key value version === B.concat
               [ "ms ", wireKey key, " ", decimal (B.length value), " M", modeLetter mode
               , binaryFlag key, casArg version, " c\r\n", value, "\r\n" ]
-          , arithmeticRequest arith key initial delta expiry version === B.concat
+          , arithmeticRequest arith key delta create version === B.concat
               [ "ma ", keyArgs, " D", decimal delta, casArg version, " M", arithLetter arith, " v c"
-              , if expiry == maxBound then "" else " N" <> decimal expiry <> " J" <> decimal initial
+              , maybe "" (\(initial, e) -> " N" <> decimal e <> " J" <> decimal initial) create
               , "\r\n" ]
           , deleteRequest key version === B.concat ["md ", keyArgs, casArg version, "\r\n"]
           , deleteManyRequest key opaque === B.concat ["md ", keyArgs, " O", decimal opaque, "\r\n"]
@@ -995,10 +1006,10 @@ main = hspec $ do
 
     it "replaces only when the key exists and the CAS matches" $
       withClient [MR "HD c8\r\n", MR "NS\r\n", MR "NF\r\n", MR "EX\r\n"] $ \client -> do
-        Client.replace client "key" "v" 0 0 0 `shouldReturn` Just 8
-        Client.replace client "key" "v" 0 0 0 `shouldReturn` Nothing
-        Client.replace client "key" "v" 0 0 4 `shouldReturn` Nothing
-        Client.replace client "key" "v" 0 0 4 `shouldReturn` Nothing
+        Client.replace client "key" "v" 0 0 Nothing `shouldReturn` Just 8
+        Client.replace client "key" "v" 0 0 Nothing `shouldReturn` Nothing
+        Client.replace client "key" "v" 0 0 (Just 4) `shouldReturn` Nothing
+        Client.replace client "key" "v" 0 0 (Just 4) `shouldReturn` Nothing
 
     it "compares and swaps" $
       withServerAndClient [MR "HD c3\r\n", MR "EX\r\n", MR "NF\r\n"] $ \server client -> do
@@ -1010,12 +1021,31 @@ main = hspec $ do
 
     it "deletes a present key" $
       withClient [MR "HD\r\n"] $ \client ->
-        Client.delete client "key" 0 `shouldReturn` True
+        Client.delete client "key" Nothing `shouldReturn` True
 
     it "reports a delete of a missing key or with a stale CAS" $
       withClient [MR "NF\r\n", MR "EX\r\n"] $ \client -> do
-        Client.delete client "key" 0 `shouldReturn` False
-        Client.delete client "key" 5 `shouldReturn` False
+        Client.delete client "key" Nothing `shouldReturn` False
+        Client.delete client "key" (Just 5) `shouldReturn` False
+
+    -- Every version is 0 on a memcached started with -C, so a version of 0
+    -- is sent as it is, not taken to mean no check: a cas with it mustn't
+    -- become a set.
+    it "sends a version of 0 rather than skipping the check" $
+      withServerAndClient
+        [ MR "EX c0\r\n", MR "EX c0\r\n", MR "HD c5\r\n", MR "HD c6\r\n", MR "EX\r\n"
+        , MR "VA 1 c7\r\n1\r\n", MR "VA 1 c8\r\n0\r\n" ] $ \server client -> do
+          Client.cas client "key" "v" 0 0 0 `shouldReturn` Nothing
+          Client.replace client "key" "v" 0 0 (Just 0) `shouldReturn` Nothing
+          Client.append client "key" "v" (Just 0) `shouldReturn` Just 5
+          Client.prepend client "key" "v" (Just 0) `shouldReturn` Just 6
+          Client.delete client "key" (Just 0) `shouldReturn` False
+          Client.increment client "key" 1 Nothing (Just 0) `shouldReturn` Just (1, 7)
+          Client.decrement client "key" 1 Nothing (Just 0) `shouldReturn` Just (0, 8)
+          mockRequests server `shouldReturn`
+            [ "version\r\n", "ms key 1 F0 T0 C0 MS c\r\nv\r\n", "ms key 1 F0 T0 C0 MR c\r\nv\r\n"
+            , "ms key 1 MA C0 c\r\nv\r\n", "ms key 1 MP C0 c\r\nv\r\n", "md key C0\r\n"
+            , "ma key D1 C0 MI v c\r\n", "ma key D1 C0 MD v c\r\n" ]
 
     it "does not retry a command the server rejected" $
       withClient [MR "CLIENT_ERROR bad\r\n", MR "VA 3 f2 c7\r\nfoo\r\n"] $ \client ->
@@ -1166,47 +1196,49 @@ main = hspec $ do
 
     it "returns Nothing when arithmetic cannot create the item" $
       withClient [MR "NS\r\n"] $ \client ->
-        Client.increment client "counter" 0 1 30 0 `shouldReturn` Nothing
+        Client.increment client "counter" 1 (Just (0, 30)) Nothing `shouldReturn` Nothing
 
     it "returns Nothing for arithmetic on a missing key it may not create, or with a stale CAS" $
-      withClient [MR "NF\r\n", MR "EX\r\n"] $ \client -> do
-        Client.increment client "counter" 0 1 maxBound 0 `shouldReturn` Nothing
-        Client.decrement client "counter" 0 1 0 5 `shouldReturn` Nothing
+      withServerAndClient [MR "NF\r\n", MR "EX\r\n"] $ \server client -> do
+        Client.increment client "counter" 1 Nothing Nothing `shouldReturn` Nothing
+        Client.decrement client "counter" 1 (Just (0, 0)) (Just 5) `shouldReturn` Nothing
+        mockRequests server `shouldReturn`
+          ["version\r\n", "ma counter D1 MI v c\r\n", "ma counter D1 C5 MD v c N0 J0\r\n"]
 
     it "returns the new counter value and CAS" $
       withServerAndClient [MR "VA 1 c2\r\n0\r\n"] $ \server client -> do
-        Client.decrement client "counter" 10 1 60 0 `shouldReturn` Just (0, 2)
+        Client.decrement client "counter" 1 (Just (10, 60)) Nothing `shouldReturn` Just (0, 2)
         mockRequests server `shouldReturn` ["version\r\n", "ma counter D1 MD v c N60 J10\r\n"]
 
     it "reads a malformed counter value as zero" $
       withClient [MR "VA 4 c3\r\n(42)\r\n"] $ \client ->
-        Client.increment client "counter" 0 1 0 0 `shouldReturn` Just (0, 3)
+        Client.increment client "counter" 1 (Just (0, 0)) Nothing `shouldReturn` Just (0, 3)
 
     it "reports arithmetic on a non-numeric value" $
       withClient [MR "CLIENT_ERROR cannot increment or decrement non-numeric value\r\n"] $ \client ->
-        Client.increment client "key" 0 1 0 0 `shouldThrow` (== OpError ErrValueNonNumeric)
+        Client.increment client "key" 1 (Just (0, 0)) Nothing `shouldThrow` (== OpError ErrValueNonNumeric)
 
     it "returns Nothing appending to a missing key" $
       withClient [MR "NS\r\n"] $ \client ->
-        Client.append client "key" "more" 0 `shouldReturn` Nothing
+        Client.append client "key" "more" Nothing `shouldReturn` Nothing
 
     it "prepends to an existing key" $
       withServerAndClient [MR "HD c4\r\n"] $ \server client -> do
-        Client.prepend client "key" "pre" 0 `shouldReturn` Just 4
+        Client.prepend client "key" "pre" Nothing `shouldReturn` Just 4
         mockRequests server `shouldReturn` ["version\r\n", "ms key 3 MP c\r\npre\r\n"]
 
     it "appends only when the key exists and the CAS matches" $
       withServerAndClient [MR "HD c6\r\n", MR "EX c0\r\n", MR "NS c0\r\n"] $ \server client -> do
-        Client.append client "key" "more" 5 `shouldReturn` Just 6
-        Client.append client "key" "more" 5 `shouldReturn` Nothing
-        Client.append client "key" "more" 5 `shouldReturn` Nothing
+        Client.append client "key" "more" (Just 5) `shouldReturn` Just 6
+        Client.append client "key" "more" (Just 5) `shouldReturn` Nothing
+        Client.append client "key" "more" (Just 5) `shouldReturn` Nothing
         mockRequests server `shouldReturn` "version\r\n" : replicate 3 "ms key 4 MA C5 c\r\nmore\r\n"
 
     it "prepends only when the key exists and the CAS matches" $
       withServerAndClient [MR "HD c6\r\n", MR "EX c0\r\n", MR "NS c0\r\n"] $ \server client -> do
-        Client.prepend client "key" "pre" 5 `shouldReturn` Just 6
-        Client.prepend client "key" "pre" 5 `shouldReturn` Nothing
-        Client.prepend client "key" "pre" 5 `shouldReturn` Nothing
+        Client.prepend client "key" "pre" (Just 5) `shouldReturn` Just 6
+        Client.prepend client "key" "pre" (Just 5) `shouldReturn` Nothing
+        Client.prepend client "key" "pre" (Just 5) `shouldReturn` Nothing
         mockRequests server `shouldReturn` "version\r\n" : replicate 3 "ms key 3 MP C5 c\r\npre\r\n"
 
     it "flushes" $
@@ -1239,7 +1271,7 @@ main = hspec $ do
     it "reports a counter the server ran out of memory creating as a status, sending it once" $
       withServerAndClient [MR "SERVER_ERROR Out of memory allocating new item\r\n", MR "VA 3 f2 c7\r\nfoo\r\n"] $
         \server client -> do
-          Client.increment client "counter" 0 1 0 0 `shouldThrow` (== OpError ErrOutOfMemory)
+          Client.increment client "counter" 1 (Just (0, 0)) Nothing `shouldThrow` (== OpError ErrOutOfMemory)
           Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
           mockRequests server `shouldReturn`
             ["version\r\n", "ma counter D1 MI v c N0 J0\r\n", "version\r\n", "mg key v f c\r\n"]
@@ -1258,10 +1290,10 @@ main = hspec $ do
     forM_
       [ ("set", \c v -> void (Client.set c "key" v 0 0))
       , ("add", \c v -> void (Client.add c "key" v 0 0))
-      , ("replace", \c v -> void (Client.replace c "key" v 0 0 0))
+      , ("replace", \c v -> void (Client.replace c "key" v 0 0 Nothing))
       , ("cas", \c v -> void (Client.cas c "key" v 0 0 1))
-      , ("append", \c v -> void (Client.append c "key" v 0))
-      , ("prepend", \c v -> void (Client.prepend c "key" v 0)) ] $ \(operation, run) ->
+      , ("append", \c v -> void (Client.append c "key" v Nothing))
+      , ("prepend", \c v -> void (Client.prepend c "key" v Nothing)) ] $ \(operation, run) ->
       it ("rejects an over-limit value from " <> operation <> " without sending anything") $ \over ->
         withRefusingClient Client.def $ \client ->
           run client over `shouldThrow` (== OpError ErrValueTooLarge)
@@ -1302,14 +1334,14 @@ main = hspec $ do
       , ("a touch", "TOUCH", "OK\r\n", \c -> void (Client.touch c "key" 0))
       , ("a set", "SET", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.set c "key" "v" 0 0))
       , ("an add", "ADD", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.add c "key" "v" 0 0))
-      , ("a replace", "REPLACE", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.replace c "key" "v" 0 0 0))
+      , ("a replace", "REPLACE", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.replace c "key" "v" 0 0 Nothing))
       , ("a cas", "SET", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.cas c "key" "v" 0 0 1))
-      , ("an append", "APPEND", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.append c "key" "v" 0))
-      , ("a prepend", "PREPEND", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.prepend c "key" "v" 0))
-      , ("an increment", "INCREMENT", "HD c1\r\n", \c -> void (Client.increment c "key" 0 1 0 0))
-      , ("a decrement", "DECREMENT", "HD c1\r\n", \c -> void (Client.decrement c "key" 0 1 0 0))
-      , ("a delete", "DELETE", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.delete c "key" 0))
-      , ("a delete", "DELETE", "EN\r\n", \c -> void (Client.delete c "key" 0))
+      , ("an append", "APPEND", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.append c "key" "v" Nothing))
+      , ("a prepend", "PREPEND", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.prepend c "key" "v" Nothing))
+      , ("an increment", "INCREMENT", "HD c1\r\n", \c -> void (Client.increment c "key" 1 (Just (0, 0)) Nothing))
+      , ("a decrement", "DECREMENT", "HD c1\r\n", \c -> void (Client.decrement c "key" 1 (Just (0, 0)) Nothing))
+      , ("a delete", "DELETE", "VA 1 f0 c1\r\nx\r\n", \c -> void (Client.delete c "key" Nothing))
+      , ("a delete", "DELETE", "EN\r\n", \c -> void (Client.delete c "key" Nothing))
       , ("a flush", "FLUSH", "HD\r\n", (`Client.flush` Nothing))
       , ("a version", "VERSION", "OK\r\n", void . Client.version) ] $
       \(request, operation, reply, run) -> do
@@ -1328,7 +1360,7 @@ main = hspec $ do
         [MR "VALUE key 0 3\r\nfoo\r\nEND\r\n", MR "HD c9\r\n", MR "NF\r\n", MR "EN\r\n"] $ \server client -> do
           Client.get client "a" `shouldThrow` (== ProtocolError (UnknownStatus "VALUE"))
           Client.set client "b" "v" 0 0 `shouldReturn` 9
-          Client.delete client "c" 0 `shouldReturn` False
+          Client.delete client "c" Nothing `shouldReturn` False
           Client.get client "d" `shouldReturn` Nothing
           mockRequests server `shouldReturn`
             [ "version\r\n", "mg a v f c\r\n"
@@ -1339,7 +1371,7 @@ main = hspec $ do
     it "takes OK as success for stores and deletes" $
       withClient [MR "OK c5\r\n", MR "OK\r\n"] $ \client -> do
         Client.set client "key" "v" 0 0 `shouldReturn` 5
-        Client.delete client "key" 0 `shouldReturn` True
+        Client.delete client "key" Nothing `shouldReturn` True
 
     -- These take any command, such as the classic delete, which gets DELETED.
     it "returns any reply but an error from keyedOp, anyOp and allOp" $
@@ -1363,7 +1395,7 @@ main = hspec $ do
         -- machine can't turn the drop into a timeout.
         dropping = fastStaysDead { Client.optsTimeout = 5 }
         withRetries n = dropping { Client.optsServerRetries = n }
-        -- Up to three connections to the server, rather than one.
+        -- Up to three connections to the server.
         threeConnections opts = opts
           { Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 3 } }
         -- Leave three connections idle in the pool, each closed by the mock,
@@ -1485,6 +1517,53 @@ main = hspec $ do
         mockRequests server `shouldReturn` ["version\r\n", "mn\r\n", "version\r\n", "mn\r\n"]
         readIORef (Server.failed s) `shouldReturn` 0
 
+    -- The resolver ignores asynchronous exceptions until let go (after 5 s at
+    -- most). Run as connecting runs, masked and holding a slot, the attempt
+    -- must still time out on time, as a server failure.
+    it "times out an attempt whose host lookup can't be interrupted" $
+      withServerAndClientOpts oneAttempt { Client.optsTimeout = 0.3 } [Noop] $ \_ client -> do
+        [s] <- toList <$> Cluster.getServers client
+        hostLookup <- newLookup
+        held <- newEmptyMVar
+        finished <- newEmptyMVar
+        let resolve _ _ _ = uninterruptibleMask_ (readMVar held) >> putMVar finished () >> return []
+            connecting s' = Server.withSocket s' $ \_ -> mask_ (addressesOf hostLookup resolve "memcached.test" "11211")
+        release <- forkIO $ threadDelay 5000000 >> void (tryPutMVar held ())
+        start <- getMonotonicTime
+        Cluster.allOp' client connecting `shouldThrow` (== ClientError Timeout)
+        end <- getMonotonicTime
+        (end - start) `shouldSatisfy` (< 2)
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+        void (tryPutMVar held ())
+        killThread release
+        timeout 1000000 (takeMVar finished) `shouldReturn` Just ()
+
+    -- An attempt that finds a lookup left running by a timeout waits for it.
+    it "waits for the host lookup that a timed-out attempt left running" $ do
+      hostLookup <- newLookup
+      calls <- newIORef (0 :: Int)
+      held <- newEmptyMVar
+      let resolve _ _ _ = atomicModifyIORef' calls (\n -> (n + 1, ())) >> readMVar held >> return []
+          lookUp = addressesOf hostLookup resolve "memcached.test" "11211"
+      timeout 100000 lookUp `shouldReturn` Nothing
+      waiting <- async lookUp
+      timeout 1000000 (waitUntilBlocked waiting) `shouldReturn` Just ()
+      putMVar held ()
+      timeout 1000000 (wait waiting) `shouldReturn` Just []
+      readIORef calls `shouldReturn` 1
+
+    -- A failed lookup's error reaches its waiters and isn't kept.
+    it "rethrows the error of a host lookup that fails, then looks it up again" $ do
+      hostLookup <- newLookup
+      firstCall <- newIORef True
+      let resolve _ _ _ = do
+            first <- atomicModifyIORef' firstCall (False,)
+            if first then ioError (userError "no such host") else return []
+          lookUp = addressesOf hostLookup resolve "memcached.test" "11211"
+      timeout 1000000 (try lookUp)
+        `shouldReturn` Just (Left (userError "no such host") :: Either IOError [N.AddrInfo])
+      timeout 1000000 lookUp `shouldReturn` Just []
+
     -- Each attempt runs with asynchronous exceptions as the caller has them:
     -- a caller that masks them gets every attempt masked, and one that
     -- doesn't, none. The first attempt fails as the mock drops its
@@ -1575,7 +1654,7 @@ main = hspec $ do
     -- reads. The mock serves one connection at a time: it answers that
     -- thread once it has sent the late reply, 250 ms after the get gives up.
     it "doesn't hand the connection of a request that timed out to a waiting thread" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 0.5 })
         [DelayMS 750 (MR "VA 3 f9 c9\r\nold\r\n"), MR "VA 3 f2 c7\r\nfoo\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           timingOut <- async $ Client.get client "key"
@@ -1602,7 +1681,7 @@ main = hspec $ do
           [DelayMS 300 CloseConnection], ["version\r\n", "mg key v f c\r\n"], isUnexpectedEOF)
       ] $ \(request, run, replies, requests, failure) ->
       it ("doesn't hand the connection of " <> request <> " to a waiting thread") $
-        withServerAndClientOpts oneAttempt (replies ++ [MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server client -> do
+        withServerAndClientOpts (oneConnection oneAttempt) (replies ++ [MR "VA 3 f2 c7\r\nfoo\r\n"]) $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           failing <- async $ run client
           waitForRequests server (length requests) `shouldReturn` requests
@@ -1618,12 +1697,12 @@ main = hspec $ do
     -- The holder lets go after 3 s at the latest, so a wait with no limit
     -- fails the test rather than hanging it.
     forM_
-      [ ("a request", \c -> void (Client.delete c "key" 0), [MR "HD\r\n"], ["md key\r\n"])
+      [ ("a request", \c -> void (Client.delete c "key" Nothing), [MR "HD\r\n"], ["md key\r\n"])
       , ("a batch", \c -> void (Client.getMany c ["key"]), [Noop, MR "MN\r\n"], ["mg key v f c q O0\r\n", "mn\r\n"])
       , ("stats", \c -> void (Client.stats c Nothing), [MR "END\r\n"], ["stats\r\n"])
       ] $ \(operation, run, replies, requests) ->
       it ("doesn't mark a server dead when " <> operation <> " times out waiting for its only connection") $
-        withServerAndClientOpts fastStaysDead replies $ \server client -> do
+        withServerAndClientOpts (oneConnection fastStaysDead) replies $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           done <- newEmptyMVar
@@ -1727,13 +1806,13 @@ main = hspec $ do
     -- against the server although it waited first: its only attempt marks
     -- the server dead.
     it "marks a server dead when a request that waited for its connection times out using it" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0 } [Noop, Noop] $ \server client -> do
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0 }) [Noop, Noop] $ \server client -> do
         [s] <- toList <$> Cluster.getServers client
         held <- newEmptyMVar
         release <- newEmptyMVar
         holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> takeMVar release
         takeMVar held
-        deleting <- async $ Client.delete client "key" 0
+        deleting <- async $ Client.delete client "key" Nothing
         waitUntilBlocked deleting
         putMVar release ()
         wait holder
@@ -1747,14 +1826,14 @@ main = hspec $ do
     -- the connection, and its only attempt marks the server dead. With a new
     -- 1 s once it had the connection, it would get the reply.
     it "counts the wait for the connection towards the attempt's timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 })
         [DelayMS 800 (MR "HD\r\n")] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           release <- newEmptyMVar
           holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> takeMVar release
           takeMVar held
-          deleting <- async $ Client.delete client "key" 0
+          deleting <- async $ Client.delete client "key" Nothing
           waitUntilBlocked deleting
           threadDelay 500000
           putMVar release ()
@@ -1770,7 +1849,7 @@ main = hspec $ do
     -- marks the server dead. The mock may read the batch's mn once that
     -- reply is sent.
     it "counts the wait for the connection towards the timeout of a batch's first reply" $
-      withServerAndClientOpts fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsServerRetries = 0, Client.optsTimeout = 1 })
         [DelayMS 800 (MR "VA 1 c1 O0\r\na\r\n"), MR "MN\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
@@ -1850,17 +1929,17 @@ main = hspec $ do
     -- thread holds for 800 ms. The second attempt starts 1 s later, gets the
     -- connection, and the mock drops it.
     it "marks a server dead when a wait timeout is followed by a server failure" $
-      withServerAndClientOpts fastStaysDead { Client.optsRetryDelay = 1 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsRetryDelay = 1 })
         [CloseConnection] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> threadDelay 800000
           takeMVar held
-          Client.delete client "key" 0 `shouldThrow` isUnexpectedEOF
+          Client.delete client "key" Nothing `shouldThrow` isUnexpectedEOF
           wait holder
           mockRequests server `shouldReturn` ["version\r\n", "md key\r\n"]
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
-          Client.delete client "key" 0 `shouldThrow` (== ClientError NoServersReady)
+          Client.delete client "key" Nothing `shouldThrow` (== ClientError NoServersReady)
 
     -- The first attempt fails after 300 ms, as the mock drops its connection
     -- or its time runs out: a server failure either way. Another thread,
@@ -1868,7 +1947,7 @@ main = hspec $ do
     -- touch has given up. The second attempt starts 300 ms later and times
     -- out waiting. A touch can be sent again; a delete would not be.
     it "doesn't mark a server dead when a server failure is followed by a wait timeout" $
-      withServerAndClientOpts fastStaysDead { Client.optsRetryDelay = 0.3 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsRetryDelay = 0.3 })
         [DelayMS 300 CloseConnection, MR "HD\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           touching <- async $ Client.touch client "key" 0
@@ -1893,7 +1972,7 @@ main = hspec $ do
     -- the server isn't marked dead. A touch can be sent again; a delete
     -- would not be.
     it "doesn't mark a server dead when retries clear a burst queued for its only connection" $
-      withServerAndClientOpts fastStaysDead { Client.optsTimeout = 0.6 }
+      withServerAndClientOpts (oneConnection fastStaysDead { Client.optsTimeout = 0.6 })
         (repeat (DelayMS 90 (MR "HD\r\n"))) $ \_ client -> do
           results <- mapConcurrently
             (\i -> try @MemcacheError (Client.touch client (C.pack (show i)) 0)) [1 .. 8 :: Int]
@@ -1912,7 +1991,7 @@ main = hspec $ do
         ([DelayMS 300 CloseConnection] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1930,7 +2009,7 @@ main = hspec $ do
         ([Noop] ++ authExchange ++ [supported, MR "VA 3 f0 c1\r\nfoo\r\n"]) $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -1982,7 +2061,7 @@ main = hspec $ do
         , MR "CLIENT_ERROR unauthenticated\r\n", MR "CLIENT_ERROR authentication failure\r\n" ] $ \server -> do
           let spec = (mockServerSpec server) { ssAuth = Auth.Auth "user" "pass" }
           client <- Client.newClient [spec]
-            Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 }
+            (oneConnection Client.def { Client.optsServerRetries = 0, Client.optsTimeout = 3 })
           first <- async $ Client.get client "key"
           waitForRequests server 1 `shouldReturn` ["version\r\n"]
           second <- async $ Client.get client "key"
@@ -2030,7 +2109,7 @@ main = hspec $ do
     -- matched. Sent once, it throws the failure instead.
     it "doesn't report an append with a version that may have been carried out as a mismatch" $
       withServerAndClientOpts fastStaysDead [Noop, MR "EX c0\r\n"] $ \server client -> do
-        Client.append client "key" "v" 9 `shouldThrow` (== ClientError Timeout)
+        Client.append client "key" "v" (Just 9) `shouldThrow` (== ClientError Timeout)
         mockRequests server `shouldReturn` ["version\r\n", "ms key 1 MA C9 c\r\nv\r\n"]
 
     -- A reply that can't be read, such as one whose value length is
@@ -2040,7 +2119,7 @@ main = hspec $ do
       it ("doesn't send " <> name <> " again after a reply with a malformed value length") $
         withServerAndClientOpts fastStaysDead [MR "VA (1) c5\r\n6\r\n", MR "VA 1 c5\r\n6\r\n"] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
-          arith client "key" 0 1 0 0 `shouldThrow` isBadLength
+          arith client "key" 1 (Just (0, 0)) Nothing `shouldThrow` isBadLength
           map (== "version\r\n") <$> mockRequests server `shouldReturn` [True, False]
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
 
@@ -2070,7 +2149,7 @@ main = hspec $ do
               N.sendAll connection ("VERSION " <> supportedVersion <> "\r\n")
         bracket (forkIO takeAll) killThread $ \_ -> flip finally (readIORef accepted >>= mapM_ N.close) $ do
           client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth] fastStaysDead
-          Client.append client "key" (C.replicate (32 * 1024 * 1024) 'x') 0
+          Client.append client "key" (C.replicate (32 * 1024 * 1024) 'x') Nothing
             `shouldThrow` (== ClientError Timeout)
           [s] <- toList <$> Cluster.getServers client
           readIORef (Server.failed s) >>= (`shouldNotBe` 0)
@@ -2110,7 +2189,7 @@ main = hspec $ do
       -- attempt runs out of its 300 ms waiting for it, and the retry, 10 ms
       -- later, gets it.
       it ("retries " <> name <> " that ran out of time waiting for its connection") $
-        withServerAndClientOpts fastStaysDead [MR reply] $ \server client -> do
+        withServerAndClientOpts (oneConnection fastStaysDead) [MR reply] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
           held <- newEmptyMVar
           holder <- async $ Server.withSocket s $ \_ -> putMVar held () >> threadDelay 450000
@@ -2165,7 +2244,7 @@ main = hspec $ do
           [CloseConnection, CloseConnection, CloseConnection, MR "VA 1 c5\r\n6\r\n"] $ \server client -> do
             [s] <- toList <$> Cluster.getServers client
             leaveThree s
-            Client.increment client "key" 0 1 0 0 `shouldReturn` Just (6, 5)
+            Client.increment client "key" 1 (Just (0, 0)) Nothing `shouldReturn` Just (6, 5)
             readIORef (Server.failed s) `shouldReturn` 0
             mockRequests server `shouldReturn`
               replicate 3 "version\r\n" ++ replicate 3 "mn\r\n" ++ ["version\r\n", "ma key D1 MI v c N0 J0\r\n"]
@@ -2182,7 +2261,7 @@ main = hspec $ do
         [s] <- toList <$> Cluster.getServers client
         Server.withSocket s $ \c -> sendRaw c "mn\r\n" >> void (recvResponse c)
         timeout 5000000 (takeMVar reset) `shouldReturn` Just ()
-        Client.increment client "key" 0 1 0 0 `shouldReturn` Just (6, 5)
+        Client.increment client "key" 1 (Just (0, 0)) Nothing `shouldReturn` Just (6, 5)
         readIORef (Server.failed s) `shouldReturn` 0
         mockRequests server `shouldReturn`
           ["version\r\n", "mn\r\n", "version\r\n", "ma key D1 MI v c N0 J0\r\n"]
@@ -2199,7 +2278,7 @@ main = hspec $ do
         waitForRequests server 2 `shouldReturn` ["version\r\n", "mn\r\n"]
         -- The mock sends MN once it has recorded the request.
         threadDelay 100000
-        Client.increment client "key" 0 1 0 0 `shouldReturn` Just (6, 5)
+        Client.increment client "key" 1 (Just (0, 0)) Nothing `shouldReturn` Just (6, 5)
         readIORef (Server.failed s) `shouldReturn` 0
         mockRequests server `shouldReturn`
           ["version\r\n", "mn\r\n", "version\r\n", "ma key D1 MI v c N0 J0\r\n"]
@@ -2213,7 +2292,7 @@ main = hspec $ do
       withServerAndClientOpts fast [MR "MN\r\nMN\r\n", MR "VA 1 c5\r\n6\r\n"] $ \server client -> do
         [s] <- toList <$> Cluster.getServers client
         Server.withSocket s $ \c -> sendRaw c "mn\r\n" >> void (recvResponse c)
-        Client.increment client "key" 0 1 0 0 `shouldReturn` Just (6, 5)
+        Client.increment client "key" 1 (Just (0, 0)) Nothing `shouldReturn` Just (6, 5)
         readIORef (Server.failed s) `shouldReturn` 0
         mockClosed server `shouldReturn` 1
         mockRequests server `shouldReturn`
@@ -2227,7 +2306,7 @@ main = hspec $ do
       withServerAndClientOpts (threeConnections dropping)
         [DelayMS 300 CloseConnection, Noop] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
-          failing <- async $ Client.increment client "key" 0 1 0 0
+          failing <- async $ Client.increment client "key" 1 (Just (0, 0)) Nothing
           waitForRequests server 2 `shouldReturn` ["version\r\n", "ma key D1 MI v c N0 J0\r\n"]
           idle <- Server.withSocket s return
           wait failing `shouldThrow` isUnexpectedEOF
@@ -2242,7 +2321,7 @@ main = hspec $ do
       withServerAndClientOpts (threeConnections dropping)
         [DelayMS 300 (MR "SERVER_ERROR backend failure\r\n"), Noop] $ \server client -> do
           [s] <- toList <$> Cluster.getServers client
-          failing <- async $ Client.increment client "key" 0 1 0 0
+          failing <- async $ Client.increment client "key" 1 (Just (0, 0)) Nothing
           waitForRequests server 2 `shouldReturn` ["version\r\n", "ma key D1 MI v c N0 J0\r\n"]
           idle <- Server.withSocket s return
           wait failing `shouldThrow` (== ProtocolError (E.ServerError "backend failure"))
@@ -2292,7 +2371,7 @@ main = hspec $ do
 
     it "closeAll closes a connection in use instead of handing it to a waiting thread" $
       withMockMemcached supportedVersion [Noop, Noop] $ \server -> do
-        s <- Server.newServerDefault Server.defaultServerOptions (mockServerSpec server)
+        s <- Server.newServerDefault (Client.optsServerOptions (oneConnection Client.def)) (mockServerSpec server)
         held <- newEmptyMVar
         release <- newEmptyMVar
         first <- async $ Server.withSocket s $ \c -> putMVar held c >> takeMVar release
@@ -2953,7 +3032,7 @@ main = hspec $ do
         cas <- Client.set client ("count" :: Client.Key) ("2" :: Client.Value)
           (0 :: Client.Flags) (60 :: Client.Expiration)
         cas `shouldBe` (9 :: Client.Version)
-        Client.increment client "count" (0 :: Client.Initial) (1 :: Client.Delta) 60 cas
+        Client.increment client "count" (1 :: Client.Delta) (Just (0 :: Client.Initial, 60)) (Just cas)
           `shouldReturn` Just (3, 10)
         results <- Client.stats client Nothing
         map snd (results :: [(Client.Server, Client.StatResults)]) `shouldBe` [[("pid", "1")]]
@@ -2969,13 +3048,20 @@ main = hspec $ do
 
     it "have the documented values" $ do
       Client.defaultServerSpec `shouldBe` Client.ServerSpec "127.0.0.1" "11211" Client.NoAuth
-      serverFields Client.defaultServerOptions `shouldBe` (1, 1, 300)
-      optionFields Client.defaultOptions `shouldBe` (1, 0.2, 1.5, 0.75, (1, 1, 300))
+      serverFields Client.defaultServerOptions `shouldBe` (4, 1, 300)
+      optionFields Client.defaultOptions `shouldBe` (1, 0.2, 1.5, 0.75, (4, 1, 300))
 
     it "are the values def gives" $ do
       Client.defaultServerSpec `shouldBe` Client.def
       serverFields Client.defaultServerOptions `shouldBe` serverFields Client.def
       optionFields Client.defaultOptions `shouldBe` optionFields Client.def
+
+    it "let a client use four connections to a server at once" $
+      withServerAndClient [Noop] $ \server client -> do
+        [s] <- toList <$> Cluster.getServers client
+        fillPool s 4
+        -- Each connection checked the version as it opened.
+        mockRequests server `shouldReturn` replicate 4 "version\r\n"
 
   describe "clusters" $ do
     -- A server's sid hashes its host and port, so two servers can have the
@@ -4014,12 +4100,12 @@ main = hspec $ do
           length <$> Cluster.getServers client `shouldReturn` 1
 
     -- Making b's server waits with asynchronous exceptions masked
-    -- uninterruptibly, so that the refresh thread can't be interrupted, as
-    -- while it looks the endpoint's name up, and the client is quit
-    -- meanwhile. quit returns at once all the same, and the kill lands once
-    -- the wait is over. If the thread that sends the kill runs late, the
-    -- refresh reaches the swap first, and the flag stops the swap. Either
-    -- way, the refresh replaces no servers, and its connection is closed.
+    -- uninterruptibly, so that the refresh thread can't be interrupted, and
+    -- the client is quit meanwhile. quit returns at once all the same, and
+    -- the kill lands once the wait is over. If the thread that sends the kill
+    -- runs late, the refresh reaches the swap first, and the flag stops the
+    -- swap. Either way, the refresh replaces no servers, and its connection
+    -- is closed.
     it "returns from quit at once while the refresh thread can't be interrupted" $
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \a ->
       withMockMemcached supportedVersion [MR "OK\r\n"] $ \b ->
@@ -4446,10 +4532,10 @@ main = hspec $ do
     valueOps =
       [ ("set",     \c -> void $ Client.set c "key" injection 0 0)
       , ("add",     \c -> void $ Client.add c "key" injection 0 0)
-      , ("replace", \c -> void $ Client.replace c "key" injection 0 0 0)
+      , ("replace", \c -> void $ Client.replace c "key" injection 0 0 Nothing)
       , ("cas",     \c -> void $ Client.cas c "key" injection 0 0 1)
-      , ("append",  \c -> void $ Client.append c "key" injection 0)
-      , ("prepend", \c -> void $ Client.prepend c "key" injection 0)
+      , ("append",  \c -> void $ Client.append c "key" injection Nothing)
+      , ("prepend", \c -> void $ Client.prepend c "key" injection Nothing)
       ]
     -- The batch operations, which pipeline their requests.
     batchOps :: [(String, Client.Client -> IO ())]
@@ -4463,6 +4549,10 @@ main = hspec $ do
     fastFailover = Client.def { Client.optsRetryDelay = 0.01, Client.optsDeadTimeout = 60 }
     -- One attempt per operation, and a server it marks dead is used again at once.
     oneAttempt = Client.def { Client.optsServerRetries = 0, Client.optsDeadTimeout = 0 }
+    -- A pool of one connection to each server, for tests in which a request
+    -- waits for the connection another holds.
+    oneConnection opts =
+      opts { Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 1 } }
     -- 300 keys, more than a batch holds: a batch of 256, then one of 44.
     batchKeys = [C.pack ("key" <> show i) | i <- [0 .. 299 :: Int]]
     -- Where each batch ended among the requests the mock received: the
@@ -4472,16 +4562,18 @@ main = hspec $ do
     -- successful reply the mock would give a retry.
     sentOnce :: [(String, B.ByteString, Client.Client -> IO ())]
     sentOnce =
-      [ ("an increment", "VA 1 c5\r\n6\r\n", \c -> void (Client.increment c "key" 0 1 0 0))
-      , ("a decrement", "VA 1 c5\r\n4\r\n", \c -> void (Client.decrement c "key" 0 1 0 0))
-      , ("an append", "HD c5\r\n", \c -> void (Client.append c "key" "v" 0))
-      , ("a prepend", "HD c5\r\n", \c -> void (Client.prepend c "key" "v" 0))
-      , ("an append with a version", "HD c5\r\n", \c -> void (Client.append c "key" "v" 9))
-      , ("a prepend with a version", "HD c5\r\n", \c -> void (Client.prepend c "key" "v" 9))
+      [ ("an increment", "VA 1 c5\r\n6\r\n", \c -> void (Client.increment c "key" 1 (Just (0, 0)) Nothing))
+      , ("a decrement", "VA 1 c5\r\n4\r\n", \c -> void (Client.decrement c "key" 1 (Just (0, 0)) Nothing))
+      , ("an append", "HD c5\r\n", \c -> void (Client.append c "key" "v" Nothing))
+      , ("a prepend", "HD c5\r\n", \c -> void (Client.prepend c "key" "v" Nothing))
+      , ("an append with a version", "HD c5\r\n", \c -> void (Client.append c "key" "v" (Just 9)))
+      , ("a prepend with a version", "HD c5\r\n", \c -> void (Client.prepend c "key" "v" (Just 9)))
       , ("an add", "HD c5\r\n", \c -> void (Client.add c "key" "v" 0 0))
-      , ("a delete", "HD\r\n", \c -> void (Client.delete c "key" 0))
-      , ("a cas with a version", "HD c5\r\n", \c -> void (Client.cas c "key" "v" 0 0 9))
-      , ("a replace with a version", "HD c5\r\n", \c -> void (Client.replace c "key" "v" 0 0 9))
+      , ("a delete", "HD\r\n", \c -> void (Client.delete c "key" Nothing))
+      , ("a cas", "HD c5\r\n", \c -> void (Client.cas c "key" "v" 0 0 9))
+      , ("a cas with version 0", "HD c5\r\n", \c -> void (Client.cas c "key" "v" 0 0 0))
+      , ("a replace with a version", "HD c5\r\n", \c -> void (Client.replace c "key" "v" 0 0 (Just 9)))
+      , ("a replace with version 0", "HD c5\r\n", \c -> void (Client.replace c "key" "v" 0 0 (Just 0)))
       ]
     -- The operations whose request can be sent again, each with a reply the
     -- mock gives the retry, and a check of the result.
@@ -4491,8 +4583,7 @@ main = hspec $ do
       , ("a get-and-touch", "VA 1 c5\r\nv\r\n", \c -> Client.gat c "key" 0 `shouldReturn` Just ("v", 0, 5))
       , ("a touch", "HD c5\r\n", \c -> Client.touch c "key" 0 `shouldReturn` Just 5)
       , ("a set", "HD c5\r\n", \c -> Client.set c "key" "v" 0 0 `shouldReturn` 5)
-      , ("a cas with version 0", "HD c5\r\n", \c -> Client.cas c "key" "v" 0 0 0 `shouldReturn` Just 5)
-      , ("a replace with version 0", "HD c5\r\n", \c -> Client.replace c "key" "v" 0 0 0 `shouldReturn` Just 5)
+      , ("a replace without a version", "HD c5\r\n", \c -> Client.replace c "key" "v" 0 0 Nothing `shouldReturn` Just 5)
       , ("a getMany batch", "VA 1 c5 O0\r\nv\r\nMN\r\n", \c -> Client.getMany c ["key"] `shouldReturn` [("key", ("v", 0, 5))])
       , ("a setMany batch", "HD c5 O0\r\nMN\r\n", \c -> Client.setMany c [("key", "v", 0, 0)] `shouldReturn` [("key", 5)])
       , ("a deleteMany batch", "HD O0\r\nMN\r\n", \c -> Client.deleteMany c ["key"])
@@ -4502,7 +4593,7 @@ main = hspec $ do
       ]
     -- A get and an increment, each with the mock's reply to it.
     getOnce = (\c -> Client.get c "key" `shouldReturn` Just ("v", 0, 5), "VA 1 c5\r\nv\r\n")
-    incrementOnce = (\c -> Client.increment c "key" 0 1 0 0 `shouldReturn` Just (6, 5), "VA 1 c5\r\n6\r\n")
+    incrementOnce = (\c -> Client.increment c "key" 1 (Just (0, 0)) Nothing `shouldReturn` Just (6, 5), "VA 1 c5\r\n6\r\n")
     loopbackAddress = N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1))
     -- Run a test with a fresh path for a Unix socket, or mark it pending
     -- where there are no Unix sockets.

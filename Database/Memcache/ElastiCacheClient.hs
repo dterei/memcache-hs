@@ -220,8 +220,7 @@ newClient options cfgEndpoint interval = bracket acquireCfgClient releaseCfgClie
       -- a swap: it can land after one, or be caught, as by a server
       -- constructor that catches every exception. Another thread sends the
       -- kill, so that quit doesn't wait while the refresh thread can't be
-      -- interrupted, as when it looks up the endpoint's name. Masked, so
-      -- that once the flag is set, the kill is sent.
+      -- interrupted. Masked, so that once the flag is set, the kill is sent.
       let stop = mask_ $ do
             atomicWriteIORef stopped True
             void $ forkIO $ killThread thread
