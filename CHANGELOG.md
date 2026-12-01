@@ -1,3 +1,72 @@
+# 0.6.0.0 - December 1st, 2026
+
+Breaking API changes, most of them from #117, so code written for 0.5 needs
+changes; see "Upgrading from 0.5" in the README. Two of them don't show up as
+compile errors: `cas` with `0` never stores, and discovery failures are no
+longer a `StringException`. Keys go to the same servers as with 0.5.
+
+## Breaking changes
+
+- The timeouts and delays in `Options` are `NominalDiffTime`s in seconds:
+  `optsServerTimeout` is now `optsTimeout`, `optsFailRetryDelay` is
+  `optsRetryDelay` and `optsDeadRetryDelay` is `optsDeadTimeout`, where they
+  were in milliseconds, with the same defaults. ElastiCache's `newClient`
+  takes the refresh interval last, in seconds, where it was the second
+  argument, in microseconds. `soKeepAlive` is a `NominalDiffTime` with every
+  resource-pool version (#126).
+- `replace`, `append`, `prepend`, `delete`, `increment` and `decrement` take
+  a `Maybe Version`: `Nothing` skips the check, as `0` did, and `Just` sends
+  the version, `0` included. The request encoders change to match (#124).
+- `increment` and `decrement` take the delta, then a
+  `Maybe (Initial, Expiration)` for creating a missing key, instead of an
+  initial value before the delta and an expiration after it. `Nothing`
+  creates none, as an expiration of `maxBound` did (#124).
+- `Auth` is positional, `Auth !Username !Password`, so the partial `username`
+  and `password` fields are gone; `show` gives `Auth "user" <redacted>`
+  (#122).
+- `Database.Memcache.Socket`, `Cluster`, `Server`, `Ketama` and `Auth` are
+  now `Database.Memcache.Internal.Socket`, `Cluster`, `Server`, `Ketama` and
+  `Auth`: still exposed, but not covered by the PVP (#129).
+- `ClientError`'s `KeyTooLong` is replaced by `InvalidKey`, for a key that is
+  empty or over 250 bytes as given or encoded, and `InvalidArgument`, for an
+  invalid `stats` argument (#119).
+- ElastiCache's `newClient` throws `DiscoveryError`, a new `MemcacheError`
+  constructor, where discovery threw a `StringException`; running out of
+  time is still `ClientError Timeout` (#120).
+- `legacyServerForKey`, 0.4's router, is removed, so switching from 0.4 in
+  stages needs 0.5.x first (#125).
+
+## Behaviour changes
+
+- `cas` always sends its version, and memcached never matches `0`, so `cas`
+  with `0` never stores, where it stored unconditionally; use `set` for that.
+  `replace` with `Just 0` doesn't store either, so on a memcached started
+  with `-C`, where every version is `0`, a `cas` or `replace` with the
+  version from `get` never stores (#124).
+- `getMany`, `setMany` and `keyedBatchOp` return their results in the order
+  given, not grouped by server; `getMany` still returns only the hits
+  (#121).
+- `defaultServerOptions` has `soNumResources = 4`, where it was 1, so each
+  server's pool holds up to four connections by default (#123).
+- An expiration over 2147483647 throws
+  `ClientError (InvalidArgument "expiration exceeds 2147483647")` before
+  anything is sent, in every operation that takes one. It used to be sent,
+  and memcached rejected it or read it as a time in the past (#128).
+
+## New
+
+- `Database.Memcache.Client` exports `ketamaServerForKey`, `getServers`,
+  `isAlive`, `serverHost` and `serverPort`, for a custom
+  `optsGetServerForKey`, and `Database.Memcache.Types` exports
+  `validateCredentials`. The new `Database.Memcache.Internal.Lookup` runs
+  host lookups (#129).
+
+## Fixes
+
+- A host lookup runs in a thread of its own, so with the threaded runtime an
+  attempt's timeout ends the wait for a slow lookup, which used to overrun
+  it. A server's attempts share the lookup in flight (#127).
+
 # 0.5.1.0 - November 29th, 2026
 
 Fixes found after 0.5.0.0 (#46), with one new function. Some change
