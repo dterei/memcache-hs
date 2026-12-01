@@ -14,11 +14,11 @@ import           Data.Maybe                (listToMaybe, maybeToList)
 import           Data.Time.Clock.POSIX     (getPOSIXTime)
 import           Data.Word                 (Word32)
 import qualified Database.Memcache.Client  as Client
-import           Database.Memcache.Cluster (Cluster, Options (..), getServers, isAlive,
-                                            ketamaServerForKey, newCluster, setServers)
 import           Database.Memcache.Errors
-import qualified Database.Memcache.Ketama  as K
-import           Database.Memcache.Server  (Server, failed, serverHost, serverPort)
+import           Database.Memcache.Internal.Cluster (Cluster, Options (..), getServers, isAlive,
+                                                     ketamaServerForKey, newCluster, setServers)
+import qualified Database.Memcache.Internal.Ketama  as K
+import           Database.Memcache.Internal.Server  (Server, failed, serverHost, serverPort)
 import           Database.Memcache.Types   (Authentication (NoAuth), Key, ServerSpec (..))
 import           KetamaVectors
 import           Test.Hspec

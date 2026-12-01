@@ -1,5 +1,7 @@
+{-# OPTIONS_HADDOCK not-home #-}
+
 {-|
-Module      : Database.Memcache.Lookup
+Module      : Database.Memcache.Internal.Lookup
 Description : Host lookups that a timeout can end
 Copyright   : (c) David Terei, 2026
 License     : BSD
@@ -7,10 +9,12 @@ Maintainer  : code@davidterei.com
 Stability   : internal
 Portability : GHC
 
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
+
 Host lookups in a thread of their own, so that a timeout can end the wait.
-Not exposed; the spec suite compiles it too, to test it.
 -}
-module Database.Memcache.Lookup (
+module Database.Memcache.Internal.Lookup (
         Lookup, newLookup, addressesOf
     ) where
 

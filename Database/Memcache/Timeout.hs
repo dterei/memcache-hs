@@ -10,7 +10,8 @@ Stability   : internal
 Portability : GHC
 
 A timeout that the action it limits can start again, with which the batches of
-"Database.Memcache.Cluster" give each reply a timeout of its own. Not exposed.
+"Database.Memcache.Internal.Cluster" give each reply a timeout of its own. Not
+exposed.
 
 This module uses CPP, to leave out "GHC.Event" on Windows, and that is why it
 is a module of its own: CPP joins each line that ends in a backslash to the

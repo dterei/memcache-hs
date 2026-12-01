@@ -1,20 +1,24 @@
 {-# LANGUAGE CApiFFI           #-}
 {-# LANGUAGE CPP               #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
 {-|
-Module      : Database.Memcache.Socket
+Module      : Database.Memcache.Internal.Socket
 Description : Meta Text protocol socket handling
 Copyright   : (c) David Terei, 2016
 License     : BSD
 Maintainer  : code@davidterei.com
-Stability   : stable
+Stability   : internal
 Portability : GHC
+
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
 
 Low-level connections, replies, and request encoders for Memcached's Meta Text
 protocol. Authentication uses the text auth-file command.
 -}
-module Database.Memcache.Socket (
+module Database.Memcache.Internal.Socket (
         -- * Types
         ArithMode(..), Connection, Response(..), StoreMode(..), WireKey(..),
         crlf,
@@ -82,10 +86,10 @@ data Response = Response
 -- | Create a connection wrapper around a socket.
 --
 -- This doesn't check the server's version. Connections that
--- "Database.Memcache.Server" makes are checked, and refuse a server older than
--- memcached 1.6.10; a connection made here directly is not, so check the
--- server's version before sending it 'storeRequest', 'setManyRequest' or
--- 'modifyRequest'.
+-- "Database.Memcache.Internal.Server" makes are checked, and refuse a server
+-- older than memcached 1.6.10; a connection made here directly is not, so
+-- check the server's version before sending it 'storeRequest',
+-- 'setManyRequest' or 'modifyRequest'.
 newConnection :: N.Socket -> IO Connection
 newConnection s = Connection s <$> newIORef B.empty
 
@@ -194,9 +198,9 @@ recvResponse s = do
 -- @ERROR Too many open connections@, which memcached sends to a new
 -- connection, and then closes it, when it is at its connection limit
 -- (@-c@): it throws 'ServerError', with the text after @ERROR@ as the
--- message, so that "Database.Memcache.Cluster" counts it against the server,
--- as it does a refused connection. Any other code this doesn't know throws
--- 'UnknownStatus'.
+-- message, so that "Database.Memcache.Internal.Cluster" counts it against
+-- the server, as it does a refused connection. Any other code this doesn't
+-- know throws 'UnknownStatus'.
 responseStatus :: Response -> IO Status
 responseStatus (Response code tokens _) = case code of
   "VA"           -> return NoError
@@ -473,8 +477,8 @@ touchRequest key expiry = render (B.length (wireKey key)) $
 --
 -- Send this only to memcached 1.6.10 or later. Older servers reject it without
 -- reading the value, and then run the value's bytes as commands. Connections
--- that "Database.Memcache.Server" makes check the server's version, but a
--- connection made with 'newConnection' directly does not.
+-- that "Database.Memcache.Internal.Server" makes check the server's version,
+-- but a connection made with 'newConnection' directly does not.
 --
 -- Nor send it with a value longer than 1 GiB, more than any memcached server
 -- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs
@@ -494,8 +498,8 @@ storeRequest mode key value flags expiry version = render (B.length (wireKey key
 --
 -- Send this only to memcached 1.6.10 or later. Older servers reject it without
 -- reading the value, and then run the value's bytes as commands. Connections
--- that "Database.Memcache.Server" makes check the server's version, but a
--- connection made with 'newConnection' directly does not.
+-- that "Database.Memcache.Internal.Server" makes check the server's version,
+-- but a connection made with 'newConnection' directly does not.
 --
 -- Nor send it with a value longer than 1 GiB, more than any memcached server
 -- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs
@@ -524,8 +528,8 @@ arithmeticRequest mode key delta create version = render (B.length (wireKey key)
 --
 -- Send this only to memcached 1.6.10 or later. Older servers reject it without
 -- reading the value, and then run the value's bytes as commands. Connections
--- that "Database.Memcache.Server" makes check the server's version, but a
--- connection made with 'newConnection' directly does not.
+-- that "Database.Memcache.Internal.Server" makes check the server's version,
+-- but a connection made with 'newConnection' directly does not.
 --
 -- Nor send it with a value longer than 1 GiB, more than any memcached server
 -- can store: from 2147483646 bytes, every memcached release up to 1.6.45 runs

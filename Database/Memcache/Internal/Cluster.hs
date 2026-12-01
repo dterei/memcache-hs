@@ -1,14 +1,18 @@
 {-# LANGUAGE RecordWildCards   #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
 {-|
-Module      : Database.Memcache.Cluster
+Module      : Database.Memcache.Internal.Cluster
 Description : Cluster Handling
 Copyright   : (c) David Terei, 2016
 License     : BSD
 Maintainer  : code@davidterei.com
-Stability   : stable
+Stability   : internal
 Portability : GHC
+
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
 
 Handles a group of connections to different Memcached servers.
 
@@ -16,12 +20,12 @@ Handles a group of connections to different Memcached servers.
 
 Keys are spread over the servers by ketama consistent hashing, computed
 exactly as libmemcached does for @MEMCACHED_BEHAVIOR_KETAMA_WEIGHTED@ (see
-"Database.Memcache.Ketama"). Each server gets 160 points on a 32-bit ring
-(156 for some numbers of servers), taken from MD5 digests of its name, and a
-key goes to the server owning the first point at or after the MD5 hash of the
-key. Adding or removing a server only moves the keys on that server's points,
-unless it changes the number of points each server gets (from 24 servers to
-25, say), which moves a few percent of the other keys too.
+"Database.Memcache.Internal.Ketama"). Each server gets 160 points on a 32-bit
+ring (156 for some numbers of servers), taken from MD5 digests of its name,
+and a key goes to the server owning the first point at or after the MD5 hash
+of the key. Adding or removing a server only moves the keys on that server's
+points, unless it changes the number of points each server gets (from 24
+servers to 25, say), which moves a few percent of the other keys too.
 
 Every server has weight 1, and is named from the host and port strings of its
 'ServerSpec' exactly as written: the host alone for port @\"11211\"@,
@@ -101,7 +105,7 @@ or more that you set yourself makes one more attempt than in 0.4, after one
 more 'optsRetryDelay'. Set it one lower to keep the old number of
 attempts. The default went from 2 to 1, which still means two attempts.
 -}
-module Database.Memcache.Cluster (
+module Database.Memcache.Internal.Cluster (
         -- * Cluster
         -- | A collection of Memcached servers with retry and routing state.
         Cluster, ServerSpec(..), Options(..), defaultOptions, newCluster,
@@ -117,8 +121,8 @@ module Database.Memcache.Cluster (
     ) where
 
 import           Database.Memcache.Errors
-import qualified Database.Memcache.Ketama as Ketama
-import           Database.Memcache.Server
+import qualified Database.Memcache.Internal.Ketama as Ketama
+import           Database.Memcache.Internal.Server
 import           Database.Memcache.Timeout (timeoutRestartable)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (..))
@@ -142,8 +146,8 @@ import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Data.Vector              as V
 import           System.Timeout
 import           UnliftIO.Exception       (Exception, SomeException, fromException, handle, throwIO, try)
-import           Database.Memcache.Socket (Response(..), WireKey, checkIdle, encodeKey, noOpRequest, recvResponse,
-                                           responseStatus, sendRaw)
+import           Database.Memcache.Internal.Socket (Response(..), WireKey, checkIdle, encodeKey, noOpRequest,
+                                                    recvResponse, responseStatus, sendRaw)
 
 -- | Number of times to retry an operation against a server after its first
 -- attempt fails, before giving up (see 'optsServerRetries').
@@ -301,11 +305,11 @@ getServers = either readMVar (pure . fst) . cServers
 -- | Replace the cluster's server set, preserving its routing and retry options.
 --
 -- Servers are kept in the order given, which breaks ties on the ketama ring
--- (see "Database.Memcache.Cluster"). A cluster given an 'MVar' caches the ring
--- for the servers in it, rebuilding it only when their hosts or ports change.
--- Every cluster made by 'setServers' shares that cache with the one it was
--- made from, so alternating between two clusters with different hosts in
--- their 'MVar's rebuilds the ring on each switch.
+-- (see "Database.Memcache.Internal.Cluster"). A cluster given an 'MVar' caches
+-- the ring for the servers in it, rebuilding it only when their hosts or ports
+-- change. Every cluster made by 'setServers' shares that cache with the one
+-- it was made from, so alternating between two clusters with different hosts
+-- in their 'MVar's rebuilds the ring on each switch.
 --
 -- A client made by ElastiCache discovery has a thread that replaces its
 -- servers, which @quit@ stops. That thread doesn't replace the servers given
@@ -363,8 +367,8 @@ aliveServers c = getServers c >>= V.filterM (serverAlive $ cDeadDelay c)
 
 -- | The default router: a key goes to its owner on the ketama ring, or if
 -- that server is marked failed, to the next live server walking forward round
--- the ring (see the module description). 'Nothing' if the cluster has no
--- servers or every server is marked failed.
+-- the ring (see "Database.Memcache.Internal.Cluster"). 'Nothing' if the
+-- cluster has no servers or every server is marked failed.
 ketamaServerForKey :: Cluster -> Key -> IO (Maybe Server)
 {-# INLINE ketamaServerForKey #-}
 ketamaServerForKey c k = do
@@ -539,7 +543,7 @@ keyedOpExpecting c operation codes = keyedOpWith c Resend (expectReply operation
 -- waiting on it. Such a connection is closed, and as after any failure
 -- before sending, the request is retried on another if retries are left.
 -- With 'optsServerRetries' at 0, the failure is thrown instead, and the
--- server is marked dead (see 'Database.Memcache.Socket.checkIdle').
+-- server is marked dead (see 'Database.Memcache.Internal.Socket.checkIdle').
 keyedOpExpectingOnce :: Cluster -> String -> [ByteString] -> Key -> (WireKey -> ByteString) -> IO Response
 {-# INLINE keyedOpExpectingOnce #-}
 keyedOpExpectingOnce c operation codes = keyedOpWith c SendOnce (expectReply operation codes)
@@ -557,10 +561,10 @@ keyedOpWith c resend check k makeReq = do
 -- | Run keyed requests grouped by their selected server, pipelining each
 -- server's requests in batches. Each request is built from its key's wire
 -- form and an opaque. The request must send the opaque unchanged as its @O@
--- flag, in decimal, as the batch encoders in "Database.Memcache.Socket" do.
--- memcached copies it into the reply, and that matches the reply to its
--- request. A request may get no reply, as a quiet miss does. The results are
--- in the order of the requests.
+-- flag, in decimal, as the batch encoders in
+-- "Database.Memcache.Internal.Socket" do. memcached copies it into the reply,
+-- and that matches the reply to its request. A request may get no reply, as a
+-- quiet miss does. The results are in the order of the requests.
 --
 -- Like 'keyedOp', a batch is sent again after a failure, even one after the
 -- server may have carried out some of its requests, so use it only for

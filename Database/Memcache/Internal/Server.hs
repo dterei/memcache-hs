@@ -1,15 +1,19 @@
 {-# LANGUAGE RecordWildCards   #-}
 {-# LANGUAGE CPP               #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
 {-|
-Module      : Database.Memcache.Server
+Module      : Database.Memcache.Internal.Server
 Description : Server Handling
 Copyright   : (c) David Terei, 2016
 License     : BSD
 Maintainer  : code@davidterei.com
-Stability   : stable
+Stability   : internal
 Portability : GHC
+
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
 
 Handles the connections between a Memcached client and a single server.
 
@@ -24,7 +28,7 @@ Memcached expected errors (part of the protocol) are returned in the Response;
 unexpected errors, such as network failures, are thrown as exceptions. The
 server's 'failed' timestamp is used by cluster retry handling.
 -}
-module Database.Memcache.Server (
+module Database.Memcache.Internal.Server (
       -- * Server
         Server(sid, failed), serverHost, serverPort, newServerDefault,
         withSocket, close, closeAll,
@@ -33,10 +37,10 @@ module Database.Memcache.Server (
         ServerOptions(..), defaultServerOptions
     ) where
 
-import           Database.Memcache.Auth
 import           Database.Memcache.Errors
-import           Database.Memcache.Lookup (Lookup, addressesOf, newLookup)
-import           Database.Memcache.Socket
+import           Database.Memcache.Internal.Auth
+import           Database.Memcache.Internal.Lookup (Lookup, addressesOf, newLookup)
+import           Database.Memcache.Internal.Socket
 import           Database.Memcache.Types.Server
 
 import           Control.Monad            (void, when)

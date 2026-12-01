@@ -1,17 +1,21 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
 {-|
-Module      : Database.Memcache.Auth
+Module      : Database.Memcache.Internal.Auth
 Description : Meta Text auth-file authentication
 Copyright   : (c) David Terei, 2016
 License     : BSD
 Maintainer  : code@davidterei.com
-Stability   : stable
+Stability   : internal
 Portability : GHC
+
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
 
 Authentication for Memcached's experimental text-protocol auth-file mode.
 -}
-module Database.Memcache.Auth
+module Database.Memcache.Internal.Auth
   ( Authentication(..)
   , Username
   , Password
@@ -20,9 +24,8 @@ module Database.Memcache.Auth
   ) where
 
 import Database.Memcache.Errors
-import Database.Memcache.Socket
+import Database.Memcache.Internal.Socket
 import Database.Memcache.Types
-import Database.Memcache.Types.Authentication (validateCredentials)
 
 import Control.Monad (void, when)
 import qualified Data.ByteString.Char8 as B8

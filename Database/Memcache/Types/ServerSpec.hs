@@ -52,8 +52,9 @@ data ServerSpec = ServerSpec
     -- | Port number server is running on. A Unix socket has none, and the
     -- client doesn't use this to connect to one, but it still names the
     -- server, as it does any other: the host and port make the server's name
-    -- on the hash ring that routes keys (see "Database.Memcache.Cluster") and
-    -- its @sid@, so changing a socket's port moves keys to other servers.
+    -- on the hash ring that routes keys (see
+    -- "Database.Memcache.Internal.Cluster") and its @sid@, so changing a
+    -- socket's port moves keys to other servers.
     -- @\"11211\"@ names a socket by its path alone, as libmemcached's
     -- @memcached_server_add@ does, and @\"0\"@ names it @path:0@, as
     -- libmemcached's @memcached_server_add_unix_socket@ and pylibmc do.

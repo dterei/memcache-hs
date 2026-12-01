@@ -1,13 +1,17 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_HADDOCK not-home #-}
 
 {-|
-Module      : Database.Memcache.Ketama
+Module      : Database.Memcache.Internal.Ketama
 Description : libmemcached-compatible consistent hashing
 Copyright   : (c) David Terei, 2026
 License     : BSD
 Maintainer  : code@davidterei.com
-Stability   : stable
+Stability   : internal
 Portability : GHC
+
+This module is internal: it isn't covered by the PVP, and may change in any
+release.
 
 Ketama consistent hashing, computed exactly as libmemcached does for
 @MEMCACHED_BEHAVIOR_KETAMA_WEIGHTED@. The cluster uses this to choose the
@@ -38,7 +42,7 @@ The details follow libmemcached so that both choose the same server:
 * A server's name is its host alone on port 11211 and @host:port@ on any other
   port (see 'serverName').
 -}
-module Database.Memcache.Ketama (
+module Database.Memcache.Internal.Ketama (
         -- * Rings
         Ring, ring, serverName,
 

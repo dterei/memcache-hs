@@ -7,15 +7,15 @@ Maintainer  : code@davidterei.com
 Stability   : stable
 Portability : GHC
 
-The 'Cluster' type, with all its fields. "Database.Memcache.Cluster" exports
-it abstractly; "Database.Memcache.ElastiCacheClient" also sets
+The 'Cluster' type, with all its fields. "Database.Memcache.Internal.Cluster"
+exports it abstractly; "Database.Memcache.ElastiCacheClient" also sets
 'cStopRefresh', which @quit@ in "Database.Memcache.Client" runs. Not exposed.
 -}
 module Database.Memcache.Types.Cluster (
         Cluster(..)
     ) where
 
-import qualified Database.Memcache.Ketama       as Ketama
+import qualified Database.Memcache.Internal.Ketama as Ketama
 import           Database.Memcache.Types        (Key)
 import           Database.Memcache.Types.Server (Server)
 

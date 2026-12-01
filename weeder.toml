@@ -1,6 +1,4 @@
-# Lookup's uses are in modules under ".", which weeder 2.7's --require-hs-files
-# skips, as their .hie files record paths starting with "./".
-roots = ["Main.main", "^Paths_.*", "^Database.Memcache.Client.*", "^Database.Memcache.Lookup.*"]
+roots = ["Main.main", "^Paths_.*", "^Database.Memcache.Client.*"]
 
 type-class-roots = true
 

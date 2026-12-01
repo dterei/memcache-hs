@@ -12,10 +12,10 @@ import           Data.IORef               (readIORef, writeIORef)
 import           Data.Maybe               (isJust)
 import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Database.Memcache.Client as M
-import qualified Database.Memcache.Cluster as Cluster
 import qualified Database.Memcache.ElastiCacheClient as EC
-import qualified Database.Memcache.Ketama as K
-import qualified Database.Memcache.Server as Server
+import qualified Database.Memcache.Internal.Cluster as Cluster
+import qualified Database.Memcache.Internal.Ketama as K
+import qualified Database.Memcache.Internal.Server as Server
 import           Database.Memcache.Types  (ServerSpec (..))
 import           Network.Socket           (Family (AF_INET), SocketOption (ReuseAddr),
                                            SocketType (Stream), bind, close, defaultProtocol,
