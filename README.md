@@ -230,6 +230,65 @@ except that its refreshes don't count the configuration it was made with, so
 the first of them to read a configuration applies it even at a lower or the
 same version.
 
+### Upgrading from 0.5
+
+Version 0.6 changes the API, so code written for 0.5 needs these changes. Keys
+go to the same servers as with 0.5.
+
+- The `Options` durations are `NominalDiffTime`s in seconds, under new names:
+  `optsServerTimeout` is now `optsTimeout`, `optsFailRetryDelay` is
+  `optsRetryDelay` and `optsDeadRetryDelay` is `optsDeadTimeout`, with the
+  same defaults. They were in milliseconds, so
+  `M.def { M.optsServerTimeout = 500 }` becomes
+  `M.def { M.optsTimeout = 0.5 }`.
+- ElastiCache's `newClient` takes the refresh interval last, in seconds:
+  `EC.newClient M.def (60 * 1000000) endpoint` becomes
+  `EC.newClient M.def endpoint 60`.
+- `soKeepAlive` is a `NominalDiffTime` with every resource-pool version, where
+  resource-pool 0.4 and later made it a `Double`. It is still in seconds.
+- `replace`, `append`, `prepend`, `delete`, `increment` and `decrement` take a
+  `Maybe Version`: pass `Nothing` wherever 0.5 code passed a version of `0`,
+  even one that is `0` only at run time (`fromMaybe 0 mv` becomes `mv`), and
+  `Just v` to check `v`.
+- `increment` and `decrement` take the delta first, and the initial value,
+  which came before it, moves into a `Maybe` pair with the expiration:
+  `M.increment mc "points" 0 5 3600 0` becomes
+  `M.increment mc "points" 5 (Just (0, 3600)) Nothing`. `Nothing` for the pair
+  leaves a missing key missing, as an expiration of `maxBound` did.
+- `Auth` is positional, without the `username` and `password` fields:
+  `M.Auth { M.username = "user", M.password = "secret" }` becomes
+  `M.Auth "user" "secret"`, and code that read the fields matches
+  `M.Auth user password` instead.
+- `Database.Memcache.Socket`, `Cluster`, `Server`, `Ketama` and `Auth` are now
+  `Database.Memcache.Internal.Socket`, `Cluster`, `Server`, `Ketama` and
+  `Auth`, which the PVP doesn't cover. `Database.Memcache.Client` now exports
+  what a custom `optsGetServerForKey` needs (`ketamaServerForKey`,
+  `getServers`, `isAlive`, `serverHost` and `serverPort`; write `Client` for
+  `Cluster` in its type), and `Database.Memcache.Types` exports
+  `validateCredentials`.
+- `KeyTooLong` is gone: an invalid key throws `InvalidKey`, and an invalid
+  `stats` argument `InvalidArgument`.
+- `legacyServerForKey` is gone, so finish any switch from 0.4's router with
+  0.5.x first (see [Upgrading from 0.4](#upgrading-from-04)).
+
+Some changes still compile, but behave differently:
+
+- `cas` with version `0` stored unconditionally in 0.5, but now never stores,
+  as memcached never matches `0`; use `set` for that. `replace` with `Just 0`
+  doesn't store either, so on a memcached started with `-C`, where every
+  version is `0`, a `cas` or `replace` with the version from `get` never
+  stores.
+- A handler for `StringException` no longer catches ElastiCache discovery
+  failures, which throw `MemcacheError`'s `DiscoveryError`.
+- `getMany` and `setMany` return their results in the order of the keys
+  given, not grouped by server.
+- Each server's pool holds up to four connections by default, where it held
+  one.
+- An expiration over 2147483647 throws `InvalidArgument` before anything is
+  sent.
+
+The [changelog](CHANGELOG.md) lists every change.
+
 ### Upgrading from 0.4
 
 Version 0.5 requires memcached 1.6.10 or newer and refuses an older server, so

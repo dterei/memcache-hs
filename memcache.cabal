@@ -1,6 +1,6 @@
 cabal-version: 3.0
 name:          memcache
-version:       0.5.1.0
+version:       0.6.0.0
 synopsis:      A memcached client library.
 description:
   A client library for a Memcached cluster. Memcached is an in-memory key-value
@@ -38,12 +38,15 @@ description:
   >     print v
 
   You should only need to import 'Database.Memcache.Client', but other modules
-  are exposed for lower-level use. Version 0.5 is a breaking change from 0.4.
-  Keys are now routed by ketama, so with /n/ servers, upgrading moves all but
-  about one key in /n/ to a different server, once. The @optsServerRetries@
-  option now counts retries, not attempts. Version 0.5, like 0.4.2.1, needs
-  memcached 1.6.10 or later. See /Upgrading from 0.4/ in the README, and the
-  changelog, for details.
+  are exposed for lower-level use: those under @Database.Memcache.Internal@
+  aren't covered by the PVP, and may change in any release. Version 0.6 is a
+  breaking change from 0.5, but keys go to the same servers; see
+  /Upgrading from 0.5/ in the README. Version 0.5 was a breaking change from
+  0.4: keys are routed by ketama, so with /n/ servers, upgrading from 0.4 moves
+  all but about one key in /n/ to a different server, once. The
+  @optsServerRetries@ option now counts retries, not attempts.
+  Version 0.5, like 0.4.2.1, needs memcached 1.6.10 or later. See
+  /Upgrading from 0.4/ in the README, and the changelog, for details.
 
 category:      Database
 homepage:      https://github.com/dterei/memcache-hs#readme
