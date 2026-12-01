@@ -9,9 +9,9 @@ import           Criterion.Main
 import qualified Data.ByteString           as B
 import qualified Data.ByteString.Char8     as C
 import qualified Database.Memcache.Client  as Client
-import           Database.Memcache.Cluster (Options (..), newCluster)
-import qualified Database.Memcache.Ketama  as Ketama
-import           Database.Memcache.Socket
+import           Database.Memcache.Internal.Cluster (Options (..), newCluster)
+import qualified Database.Memcache.Internal.Ketama  as Ketama
+import           Database.Memcache.Internal.Socket
 import           Database.Memcache.Types   (Authentication (NoAuth), ServerSpec (..))
 
 main :: IO ()

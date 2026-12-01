@@ -5,16 +5,16 @@ module Main where
 import           FileLimit
 import           MockServer
 import           RoutingSpec
-import qualified Database.Memcache.Auth    as Auth
 import qualified Database.Memcache.Client  as Client
-import qualified Database.Memcache.Cluster as Cluster
 import qualified Database.Memcache.ElastiCacheClient as EC
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Errors  as E
-import           Database.Memcache.Lookup  (addressesOf, newLookup)
-import qualified Database.Memcache.Server  as Server
-import           Database.Memcache.Socket
-import           Database.Memcache.Types   (ServerSpec (..), parseServerSpec)
+import qualified Database.Memcache.Internal.Auth    as Auth
+import qualified Database.Memcache.Internal.Cluster as Cluster
+import           Database.Memcache.Internal.Lookup  (addressesOf, newLookup)
+import qualified Database.Memcache.Internal.Server  as Server
+import           Database.Memcache.Internal.Socket
+import           Database.Memcache.Types   (ServerSpec (..), parseServerSpec, validateCredentials)
 import           Test.Hspec
 import           Test.Hspec.QuickCheck     (modifyMaxSuccess, prop)
 import           Test.QuickCheck
@@ -31,8 +31,8 @@ import           Control.Concurrent        (MVar, ThreadId, forkIO, getNumCapabi
 import           Control.Exception         (MaskingState (..), SomeException, bracket,
                                             displayException, finally, getMaskingState, mask_,
                                             try, uninterruptibleMask_)
-import           Control.Monad             (forM_, forever, replicateM_, unless, void, when,
-                                            (>=>))
+import           Control.Monad             (filterM, forM_, forever, replicateM_, unless, void,
+                                            when, (>=>))
 import           Data.Either               (isLeft, isRight)
 import           Data.Foldable             (toList)
 import           Data.IORef                (atomicModifyIORef', newIORef, readIORef,
@@ -2630,17 +2630,17 @@ main = hspec $ do
         Auth.authenticate connection Auth.NoAuth `shouldReturn` ()
 
     it "validates credential delimiters" $ do
-      Auth.validateCredentials "user" "pass" `shouldBe` Right ()
+      validateCredentials "user" "pass" `shouldBe` Right ()
       -- memcached's auth file splits each line at its first ':'.
-      Auth.validateCredentials "user" "pa:ss" `shouldBe` Right ()
+      validateCredentials "user" "pa:ss" `shouldBe` Right ()
       -- memcached splits the credentials it is sent at spaces only, and its
       -- auth file ends a password only at CR, LF or NUL, so a tab is part of
       -- either.
-      Auth.validateCredentials "us\ter" "pass" `shouldBe` Right ()
-      Auth.validateCredentials "user" "pa\tss" `shouldBe` Right ()
-      mapM_ (\c -> Auth.validateCredentials ("us" <> c <> "er") "pass" `shouldSatisfy` isLeft)
+      validateCredentials "us\ter" "pass" `shouldBe` Right ()
+      validateCredentials "user" "pa\tss" `shouldBe` Right ()
+      mapM_ (\c -> validateCredentials ("us" <> c <> "er") "pass" `shouldSatisfy` isLeft)
         [" ", "\r", "\n", "\0", ":"]
-      mapM_ (\c -> Auth.validateCredentials "user" ("pa" <> c <> "ss") `shouldSatisfy` isLeft)
+      mapM_ (\c -> validateCredentials "user" ("pa" <> c <> "ss") `shouldSatisfy` isLeft)
         [" ", "\r", "\n", "\0"]
 
     it "authenticates each new client connection" $
@@ -3043,7 +3043,7 @@ main = hspec $ do
         let uri = "memcached://" <> percentEncode user <> ":" <> percentEncode pass <> "@cache.example"
         in fmap specFields (parseServerSpec uri) === Right ("cache.example", "11211", Just (user, pass))
 
-  describe "Database.Memcache.Client alone" $
+  describe "Database.Memcache.Client alone" $ do
     -- Every name is qualified by Client, so this stops compiling if the module
     -- stops exporting a type its own signatures use.
     it "names the types its signatures use" $
@@ -3062,6 +3062,33 @@ main = hspec $ do
           `shouldReturn` Just (3, 10)
         results <- Client.stats client Nothing
         map snd (results :: [(Client.Server, Client.StatResults)]) `shouldBe` [[("pid", "1")]]
+
+    -- A custom router, with every name qualified by Client too: keys that
+    -- begin "local:" go to a live server on 127.0.0.1, and the rest as the
+    -- default router sends them.
+    it "has what a custom router needs" $
+      withMockMemcached supportedVersion [MR "SERVER_ERROR down\r\n"] $ \server -> do
+        let local :: Client.Client -> Client.Key -> IO (Maybe Client.Server)
+            local c key
+              | "local:" `B.isPrefixOf` key = do
+                  live <- filterM (Client.isAlive c) . toList =<< Client.getServers c
+                  return $ find ((== "127.0.0.1") . Client.serverHost) live
+              | otherwise = Client.ketamaServerForKey c key
+        client <- Client.newClient
+          [Client.ServerSpec "cache.example" "11211" Client.NoAuth, mockServerSpec server]
+          Client.def
+            { Client.optsGetServerForKey = local
+            , Client.optsServerRetries = 0
+            , Client.optsDeadTimeout = 3600
+            }
+        fmap Client.serverPort <$> local client "local:key"
+          `shouldReturn` Just (show (mockPort server))
+        -- The failure marks the mock's server failed, so the router skips it,
+        -- as ketamaServerForKey does for other keys.
+        Client.get client "local:key"
+          `shouldThrow` (== Client.ProtocolError (Client.ServerError "down"))
+        Client.get client "local:key" `shouldThrow` (== Client.ClientError Client.NoServersReady)
+        fmap Client.serverHost <$> local client "key" `shouldReturn` Just "cache.example"
 
   describe "named defaults" $ do
     -- Options and ServerOptions have no Eq instance (Options holds functions),

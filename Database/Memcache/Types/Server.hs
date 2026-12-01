@@ -9,16 +9,16 @@ Maintainer  : code@davidterei.com
 Stability   : stable
 Portability : GHC
 
-The 'Server' type, with all its fields. "Database.Memcache.Server" exports it
-with only some of them; "Database.Memcache.Cluster" also sets 'slotTaken'.
-Not exposed.
+The 'Server' type, with all its fields. "Database.Memcache.Internal.Server"
+exports it with only some of them; "Database.Memcache.Internal.Cluster" also
+sets 'slotTaken'. Not exposed.
 -}
 module Database.Memcache.Types.Server (
         Server(..), Slot
     ) where
 
-import           Database.Memcache.Lookup       (Lookup)
-import           Database.Memcache.Socket       (Connection)
+import           Database.Memcache.Internal.Lookup (Lookup)
+import           Database.Memcache.Internal.Socket (Connection)
 import           Database.Memcache.Types        (Authentication)
 
 import           Data.IORef

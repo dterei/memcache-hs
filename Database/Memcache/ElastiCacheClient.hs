@@ -39,10 +39,10 @@ import qualified Data.Version as Version
 import Data.Word (Word64)
 import Database.Memcache.Client (Client, optsServerSpecsToServers, optsServerOptions, optsTimeout)
 import qualified Database.Memcache.Client as Client
-import Database.Memcache.Cluster (Options, getServers, setServers)
 import Database.Memcache.Errors (ClientError (Timeout), MemcacheError (ClientError, DiscoveryError))
-import Database.Memcache.Server (Server, closeAll, withSocket)
-import Database.Memcache.Socket (Connection, crlf, recvRawUntil, sendRaw, versionRequest)
+import Database.Memcache.Internal.Cluster (Options, getServers, setServers)
+import Database.Memcache.Internal.Server (Server, closeAll, withSocket)
+import Database.Memcache.Internal.Socket (Connection, crlf, recvRawUntil, sendRaw, versionRequest)
 import Database.Memcache.Types.Authentication (Authentication (NoAuth))
 import Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import Database.Memcache.Types.ServerSpec (ServerSpec (..), parseServerSpec)

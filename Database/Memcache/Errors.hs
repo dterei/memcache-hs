@@ -28,8 +28,8 @@ import           UnliftIO.Exception
 -- | The exceptions that a Memcached client throws, other than an
 -- 'IOException' from the network and those below. Settings the client can't
 -- use throw an @ErrorCall@: server options that resource-pool rejects, such
--- as 'Database.Memcache.Server.soNumResources' smaller than
--- 'Database.Memcache.Server.soNumStripes' with resource-pool 0.4 or later,
+-- as 'Database.Memcache.Client.soNumResources' smaller than
+-- 'Database.Memcache.Client.soNumStripes' with resource-pool 0.4 or later,
 -- when a client is created, and a Unix socket path too long for the system,
 -- when an operation connects to it.
 --
@@ -63,11 +63,11 @@ instance Exception MemcacheError where
 -- | Errors that occur on the client.
 data ClientError
     -- | No server is available: the cluster has none, every server is marked
-    -- failed, or the router ('Database.Memcache.Cluster.optsGetServerForKey')
+    -- failed, or the router ('Database.Memcache.Client.optsGetServerForKey')
     -- chose none.
     = NoServersReady
     -- | The attempt that ended an operation ran out of time
-    -- ('Database.Memcache.Cluster.optsTimeout'): the last attempt, or,
+    -- ('Database.Memcache.Client.optsTimeout'): the last attempt, or,
     -- for a request that mustn't be sent twice, the attempt that had started
     -- sending it. The attempt may have been waiting for a free connection to
     -- the server, connecting, authenticating, checking the server's version,
@@ -117,7 +117,7 @@ data ProtocolError
     -- connection, and then closes it, when it is at its connection limit
     -- (@-c@), with the message @\"Too many open connections\"@. Unlike other
     -- error replies, it counts against the server, as a timeout does (see
-    -- 'Database.Memcache.Cluster.optsServerRetries').
+    -- 'Database.Memcache.Client.optsServerRetries').
     | ServerError   { protocolError :: String }
     -- | Memcached rejected the command.
     | BadCommand    { protocolError :: String }

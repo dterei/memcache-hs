@@ -296,10 +296,11 @@ memcached servers.
 ## Architecture Notes
 
 We're relying on `Data.Pool` for thread safety right now. Each server has its
-own pool, and grabbing a connection from it (`Server.withSocket`) blocks other
-requests using that connection until the operation completes. `getMany`,
-`setMany` and `deleteMany` are the exception: they pipeline Meta Text requests
-to each server in batches of up to 256, each batch over one pooled connection.
+own pool, and grabbing a connection from it (`Internal.Server.withSocket`)
+blocks other requests using that connection until the operation completes.
+`getMany`, `setMany` and `deleteMany` are the exception: they pipeline Meta
+Text requests to each server in batches of up to 256, each batch over one
+pooled connection.
 Each reply in a batch has its own `optsTimeout`, as the single requests
 the batch stands for would: the first reply's also covers waiting for a
 connection and sending the batch, and each later reply's starts once the reply

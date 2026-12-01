@@ -12,7 +12,7 @@ representation of the protocol.
 -}
 module Database.Memcache.Types (
         -- * Authentication
-        Authentication(..), Username, Password,
+        Authentication(..), Username, Password, validateCredentials,
 
         -- * Fields & Values
         Key, Value, Initial, Delta, Expiration, Flags,
@@ -22,7 +22,7 @@ module Database.Memcache.Types (
 
 import           Data.ByteString (ByteString)
 import           Data.Word
-import           Database.Memcache.Types.Authentication (Authentication(..), Username, Password)
+import           Database.Memcache.Types.Authentication (Authentication(..), Username, Password, validateCredentials)
 import           Database.Memcache.Types.ServerSpec (ServerSpec(..), defaultServerSpec, parseServerSpec)
 
 -- | Memcached key bytes.

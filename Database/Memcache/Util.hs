@@ -70,8 +70,8 @@ withDetail problem detail = problem <> ": " <> escape kept <> ellipsis
 -- An item holds its key and a header as well as its value, so no memcached
 -- server can store a value this long. The operations in
 -- "Database.Memcache.Client" that store a value reject a longer one before
--- anything is sent, and 'Database.Memcache.Socket.recvResponse' rejects a
--- reply that claims a longer one before reading any of it, so that the
--- client can read back any value it can store.
+-- anything is sent, and 'Database.Memcache.Internal.Socket.recvResponse'
+-- rejects a reply that claims a longer one before reading any of it, so that
+-- the client can read back any value it can store.
 maxValueLength :: Int
 maxValueLength = 1024 * 1024 * 1024

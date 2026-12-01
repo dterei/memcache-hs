@@ -13,7 +13,7 @@ A Memcached client using the Meta (text) protocol. Memcached is an in-memory
 key-value store typically used as a distributed and shared cache. Clients can
 connect to a single Memcached server or a cluster of servers; clusters route
 each key to a server by ketama consistent hashing, compatible with
-libmemcached (see "Database.Memcache.Cluster").
+libmemcached (see "Database.Memcache.Internal.Cluster").
 
 This requires memcached 1.6.10 or newer. Older servers reject the meta set
 command this client stores values with, without reading the value that
@@ -178,6 +178,10 @@ module Database.Memcache.Client (
         -- ** Configuration types
         Retries, ServerOptions(..), defaultServerOptions, Server,
 
+        -- ** Routing
+        -- | The default 'optsGetServerForKey', and what a custom one can use.
+        ketamaServerForKey, getServers, isAlive, serverHost, serverPort,
+
         -- * Fields & Values
         Key, Value, Initial, Delta, Expiration, Flags, Version,
 
@@ -202,10 +206,10 @@ module Database.Memcache.Client (
         MemcacheError(..), Status(..), ClientError(..), ProtocolError(..)
     ) where
 
-import           Database.Memcache.Cluster
 import           Database.Memcache.Errors
-import           Database.Memcache.Server
-import           Database.Memcache.Socket
+import           Database.Memcache.Internal.Cluster
+import           Database.Memcache.Internal.Server
+import           Database.Memcache.Internal.Socket
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import           Database.Memcache.Util    (maxValueLength)
