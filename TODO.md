@@ -1,7 +1,7 @@
 ## ToDo
 
-Behavior and API fixes are tracked in
-[#46](https://github.com/dterei/memcache-hs/issues/46).
+Bugs and planned changes are tracked in the
+[issues](https://github.com/dterei/memcache-hs/issues).
 
 Optional:
 
@@ -11,10 +11,6 @@ Optional:
 - Differentiate between two expiration modes?
 - Simpler interface?
 - Configurable fail-over mode
-
-Protocol:
-
-- Review quiet multi-get behavior when a server closes before `mn`.
 
 Performance:
 
@@ -26,7 +22,6 @@ Nice-to-have:
 - Built-in modulo sharding (custom routing works through `optsGetServerForKey`)
 - Server weights
 - Asynchronous support?
-- Max value validation before sending
 - Server error handling mode where we return misses and ignore sets
 
 Maybe:
