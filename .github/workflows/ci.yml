@@ -74,10 +74,18 @@ jobs:
           # Replaces the default "--fast --pedantic"; also build the benchmark.
           stack-build-arguments: --fast --pedantic --bench --no-run-benchmarks
 
+      # With --require-hs-files, the action's default, the weeder it installs
+      # for this GHC (2.7.0) skips every module under ".". Run it without, on
+      # a clean rebuild, as the restored cache can hold stale .hie files.
+      - if: ${{ matrix.stack-yaml == 'stack.yaml' }}
+        run: |
+          stack clean
+          stack build --fast --pedantic --bench --no-run-benchmarks --test --no-run-tests
       - if: ${{ matrix.stack-yaml == 'stack.yaml' }}
         uses: freckle/weeder-action@7a2b2344b15eb8fa6532c0b4c202b135c25d778c # v3.0.15
         with:
           ghc-version: ${{ steps.stack.outputs.compiler-version }}
+          weeder-arguments: --config weeder.toml
 
   lint:
     runs-on: ubuntu-26.04
