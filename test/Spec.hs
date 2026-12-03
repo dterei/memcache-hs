@@ -744,6 +744,18 @@ main = hspec $ do
             [ "version\r\n", "mg one v f c q O0\r\n", "mn\r\n"
             , "version\r\n", "mg one v f c q O0\r\n", "mn\r\n" ]
 
+    -- The mock closes the connection instead of answering the second request,
+    -- so it never reads the first attempt's mn. The hit read before the close
+    -- is dropped: the results come from the retry, where "two" misses quietly.
+    it "sends the batch again after the server closes the connection part-way" $
+      withServerAndClientOpts fastFailover
+        [MR "VA 1 f0 c1 O0\r\na\r\n", CloseConnection, MR "VA 1 f0 c2 O0\r\nb\r\n", Noop, MR "MN\r\n"] $
+          \server client -> do
+            Client.getMany client ["one", "two"] `shouldReturn` [("one", ("b", 0, 2))]
+            mockRequests server `shouldReturn`
+              [ "version\r\n", "mg one v f c q O0\r\n", "mg two v f c q O1\r\n"
+              , "version\r\n", "mg one v f c q O0\r\n", "mg two v f c q O1\r\n", "mn\r\n" ]
+
     -- The unknown reply answers the batch's mn, so the mock has recorded both
     -- requests of each attempt before the client sees it.
     it "marks the server dead once every attempt at a batch gets an unknown code" $
