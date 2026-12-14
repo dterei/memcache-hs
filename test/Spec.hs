@@ -3457,9 +3457,8 @@ main = hspec $ do
         N.bind listener (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
         N.listen listener 1
         port <- N.socketPort listener
-        let servers opts = mapM (\spec -> Server.newServerWith (TLS.connectTLS settings (ssHost spec)) opts spec)
         client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
-          oneAttempt { Client.optsTimeout = 0.3, Client.optsServerSpecsToServers = servers }
+          oneAttempt { Client.optsTimeout = 0.3, Client.optsServerSpecsToServers = viaTLS settings }
         [s] <- toList <$> Cluster.getServers client
         bracket (forkIO (threadDelay 5000000 >> N.close listener)) killThread $ \_ -> do
           start <- getMonotonicTime
@@ -3467,6 +3466,41 @@ main = hspec $ do
           end <- getMonotonicTime
           (end - start) `shouldSatisfy` (< 2)
         readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- memcached at its connection limit writes this line to a new
+    -- connection, TLS or not, and closes it: a server failure, as without TLS.
+    it "throws memcached's connection-limit line in place of the handshake as a server failure" $
+      withSystemCAs $ \settings ->
+        withListenerServing (`N.sendAll` "ERROR Too many open connections\r\n") $ \port taken -> do
+          client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
+            fastFailover { Client.optsServerSpecsToServers = viaTLS settings }
+          [s] <- toList <$> Cluster.getServers client
+          Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
+          taken `shouldReturn` 2
+          readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
+    -- memcached without TLS takes the handshake, which holds line feeds, for
+    -- a command it doesn't know, or in auth-file mode for one sent before
+    -- authenticating, and keeps the connection open. tls 2.0 to 2.3 read
+    -- "CLIENT_ERROR" as the header of a record they can wait for.
+    forM_ [ ("ERROR", UnknownOp "ERROR in reply to the TLS handshake; the port isn't serving TLS")
+          , ( "CLIENT_ERROR unauthenticated"
+            , BadCommand "unauthenticated in reply to the TLS handshake; the port isn't serving TLS" ) ] $
+      \(reply, err) ->
+        it ("throws a port's " <> C.unpack reply <> " in reply to the handshake, naming TLS, without retrying") $
+          withSystemCAs $ \settings -> do
+            let answer connection = do
+                  request <- N.recv connection 4096
+                  if C.elem '\n' request then N.sendAll connection (reply <> "\r\n") >> drain connection
+                    else unless (B.null request) (answer connection)
+                drain connection = N.recv connection 4096 >>= \rest -> unless (B.null rest) (drain connection)
+            withListenerServing answer $ \port taken -> do
+              client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
+                fastFailover { Client.optsServerSpecsToServers = viaTLS settings }
+              [s] <- toList <$> Cluster.getServers client
+              Client.get client "key" `shouldThrow` (== ProtocolError err)
+              taken `shouldReturn` 1
+              readIORef (Server.failed s) `shouldReturn` 0
 
   describe "ElastiCache discovery" $ do
     it "rejects an endpoint that is not a configuration endpoint" $
@@ -5054,6 +5088,29 @@ withOpenFiles n test = do
 withSystemCAs :: (TLS.TLSSettings -> Expectation) -> Expectation
 withSystemCAs test =
   tryIO (TLS.loadTLSSettings Nothing Nothing Nothing) >>= either (pendingWith . displayException) test
+
+-- | Servers that connect with TLS, using the settings, for
+-- 'Client.optsServerSpecsToServers'.
+viaTLS :: TLS.TLSSettings -> Client.ServerOptions -> [ServerSpec] -> IO [Server.Server]
+viaTLS settings opts = mapM (\spec -> Server.newServerWith (TLS.connectTLS settings (ssHost spec)) opts spec)
+
+-- | Run an action with a listener on 127.0.0.1 that serves each connection
+-- it takes with the function, in a thread of its own, and then closes it.
+-- The action is passed the listener's port and an action that counts the
+-- connections taken. The connections are closed when the action ends.
+withListenerServing :: (N.Socket -> IO ()) -> (N.PortNumber -> IO Int -> IO a) -> IO a
+withListenerServing serve action =
+  bracket (N.socket N.AF_INET N.Stream N.defaultProtocol) N.close $ \listener -> do
+    N.bind listener (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+    N.listen listener 8
+    port <- N.socketPort listener
+    accepted <- newIORef []
+    let takeAll = forever $ do
+          (connection, _) <- N.accept listener
+          atomicModifyIORef' accepted (\earlier -> (connection : earlier, ()))
+          forkIO (void (tryIO (serve connection)) `finally` N.close connection)
+    bracket (forkIO takeAll) killThread $ \_ ->
+      action port (length <$> readIORef accepted) `finally` (readIORef accepted >>= mapM_ N.close)
 
 -- | The given address with its port replaced.
 atPort :: N.PortNumber -> N.SockAddr -> N.SockAddr
