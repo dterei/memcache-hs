@@ -3452,13 +3452,13 @@ main = hspec $ do
     -- does, and the attempt's timeout must still end it, as a server
     -- failure. If it didn't, closing the listener after 5 s resets the
     -- connection, which fails the test rather than hanging it.
-    it "times out a handshake that gets no reply, and marks the server dead" $ withSystemCAs $ \settings ->
+    it "times out a handshake that gets no reply, and marks the server dead" $ withSystemCAs $ \servers ->
       bracket (N.socket N.AF_INET N.Stream N.defaultProtocol) N.close $ \listener -> do
         N.bind listener (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
         N.listen listener 1
         port <- N.socketPort listener
         client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
-          oneAttempt { Client.optsTimeout = 0.3, Client.optsServerSpecsToServers = viaTLS settings }
+          oneAttempt { Client.optsTimeout = 0.3, Client.optsServerSpecsToServers = servers }
         [s] <- toList <$> Cluster.getServers client
         bracket (forkIO (threadDelay 5000000 >> N.close listener)) killThread $ \_ -> do
           start <- getMonotonicTime
@@ -3470,10 +3470,10 @@ main = hspec $ do
     -- memcached at its connection limit writes this line to a new
     -- connection, TLS or not, and closes it: a server failure, as without TLS.
     it "throws memcached's connection-limit line in place of the handshake as a server failure" $
-      withSystemCAs $ \settings ->
+      withSystemCAs $ \servers ->
         withListenerServing (`N.sendAll` "ERROR Too many open connections\r\n") $ \port taken -> do
           client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
-            fastFailover { Client.optsServerSpecsToServers = viaTLS settings }
+            fastFailover { Client.optsServerSpecsToServers = servers }
           [s] <- toList <$> Cluster.getServers client
           Client.get client "key" `shouldThrow` (== ProtocolError (E.ServerError "Too many open connections"))
           taken `shouldReturn` 2
@@ -3488,7 +3488,7 @@ main = hspec $ do
             , BadCommand "unauthenticated in reply to the TLS handshake; the port isn't serving TLS" ) ] $
       \(reply, err) ->
         it ("throws a port's " <> C.unpack reply <> " in reply to the handshake, naming TLS, without retrying") $
-          withSystemCAs $ \settings -> do
+          withSystemCAs $ \servers -> do
             let answer connection = do
                   request <- N.recv connection 4096
                   if C.elem '\n' request then N.sendAll connection (reply <> "\r\n") >> drain connection
@@ -3496,11 +3496,29 @@ main = hspec $ do
                 drain connection = N.recv connection 4096 >>= \rest -> unless (B.null rest) (drain connection)
             withListenerServing answer $ \port taken -> do
               client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
-                fastFailover { Client.optsServerSpecsToServers = viaTLS settings }
+                fastFailover { Client.optsServerSpecsToServers = servers }
               [s] <- toList <$> Cluster.getServers client
               Client.get client "key" `shouldThrow` (== ProtocolError err)
               taken `shouldReturn` 1
               readIORef (Server.failed s) `shouldReturn` 0
+
+    -- memcached never serves TLS on a Unix socket. No pool can hold 0
+    -- connections, so making the server for 127.0.0.1 would throw too.
+    it "throws an ErrorCall for a Unix socket when the client is made, before making any server" $
+      withSystemCAs $ \servers ->
+        Client.newClient [ServerSpec "127.0.0.1" "11211" Auth.NoAuth, ServerSpec "/run/memcached.sock" "11211" Auth.NoAuth]
+          Client.def { Client.optsServerSpecsToServers = servers
+                     , Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 0 } }
+          `shouldThrow` errorCall "tlsServers: memcached doesn't serve TLS on the Unix socket /run/memcached.sock"
+
+    it "throws an IOError for a CA file that is missing or has no certificates" $ do
+      Client.tlsServers Client.def { Client.tlsCAFile = Just "/nonexistent/ca.pem" } `shouldThrow` isDoesNotExistError
+      Client.tlsServers Client.def { Client.tlsCAFile = Just "/dev/null" }
+        `shouldThrow` (== userError "no certificates in /dev/null")
+
+    it "throws an IOError for a client key file without a key" $ withSystemCAs $ \_ ->
+      Client.tlsServers Client.def { Client.tlsClientCert = Just ("/dev/null", "/dev/null") }
+        `shouldThrow` (== userError "/dev/null and /dev/null: no keys found")
 
   describe "ElastiCache discovery" $ do
     it "rejects an endpoint that is not a configuration endpoint" $
@@ -5083,16 +5101,12 @@ withOpenFiles n test = do
   enough <- isRight <$> tryIO (replicateM_ n open) `finally` (readIORef opened >>= mapM_ N.close)
   if enough then test else pendingWith $ "cannot have " ++ show n ++ " files open at once"
 
--- | Run a test with TLS settings that trust the system's CAs, or mark it
--- pending where there are none, as loading them then fails.
-withSystemCAs :: (TLS.TLSSettings -> Expectation) -> Expectation
+-- | Run a test with servers that connect with TLS, trusting the system's
+-- CAs, for 'Client.optsServerSpecsToServers', or mark it pending where there
+-- are none, as loading them then fails.
+withSystemCAs :: ((Client.ServerOptions -> [ServerSpec] -> IO [Server.Server]) -> Expectation) -> Expectation
 withSystemCAs test =
-  tryIO (TLS.loadTLSSettings Nothing Nothing Nothing) >>= either (pendingWith . displayException) test
-
--- | Servers that connect with TLS, using the settings, for
--- 'Client.optsServerSpecsToServers'.
-viaTLS :: TLS.TLSSettings -> Client.ServerOptions -> [ServerSpec] -> IO [Server.Server]
-viaTLS settings opts = mapM (\spec -> Server.newServerWith (TLS.connectTLS settings (ssHost spec)) opts spec)
+  tryIO (Client.tlsServers Client.def) >>= either (pendingWith . displayException) test
 
 -- | Run an action with a listener on 127.0.0.1 that serves each connection
 -- it takes with the function, in a thread of its own, and then closes it.
