@@ -80,7 +80,11 @@ data ClientError
     | Timeout
     -- | Credentials were rejected before being sent: they contain a
     -- forbidden delimiter, or the server is not in auth-file mode, as it
-    -- answered the @version@ request sent before them with @VERSION@.
+    -- answered the @version@ request sent before them with @VERSION@. Over
+    -- TLS, also thrown when the server's certificate is refused, other than
+    -- by tls's own checks, and when the server's alert says it refuses the
+    -- client's certificate or requires one, unless, with tls 2.4.4 to 2.6.4,
+    -- the alert comes after the handshake.
     | InvalidAuthentication String
     -- | A key was rejected before being sent: it is empty, or longer than 250
     -- bytes as given or once encoded.
@@ -103,7 +107,9 @@ data ProtocolError
     -- other reply that is neither an error nor a readable version; the
     -- message quotes the reply. The connection is then closed, having sent
     -- only the authentication exchange, when credentials are set, and
-    -- @version@.
+    -- @version@. Over TLS, also thrown when the server answers the handshake
+    -- with @ERROR@, as memcached does on a port that isn't serving TLS; the
+    -- message says so.
     | UnknownOp     { protocolError :: String }
     -- | Unknown Memcached status field value.
     | UnknownStatus { protocolError :: String }
@@ -119,7 +125,9 @@ data ProtocolError
     -- error replies, it counts against the server, as a timeout does (see
     -- 'Database.Memcache.Client.optsServerRetries').
     | ServerError   { protocolError :: String }
-    -- | Memcached rejected the command.
+    -- | Memcached rejected the command. Over TLS, also thrown when the server
+    -- answers the handshake with @CLIENT_ERROR@, as memcached in auth-file
+    -- mode does on a port that isn't serving TLS; the message says so.
     | BadCommand    { protocolError :: String }
     -- | Network socket closed without receiving enough bytes.
     | UnexpectedEOF { protocolError :: String }
