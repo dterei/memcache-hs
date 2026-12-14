@@ -183,7 +183,6 @@ test-suite integration
     , network
     , process
     , time
-    , tls
     , unliftio
 
 benchmark parser
