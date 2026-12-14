@@ -97,6 +97,7 @@ library
     Database.Memcache.Internal.Lookup
     Database.Memcache.Internal.Server
     Database.Memcache.Internal.Socket
+    Database.Memcache.Internal.TLS
     Database.Memcache.Types
 
   other-modules:
@@ -131,6 +132,12 @@ library
     , time               >=1.11.1.1
     , unliftio           >=0.2.25.0
     , vector             >=0.12.3.1
+    -- For TLS. The lower bounds are the versions Stackage LTS 22.14 has.
+    , crypton-x509             >=1.7.6
+    , crypton-x509-store       >=1.6.9
+    , crypton-x509-system      >=1.6.7
+    , crypton-x509-validation  >=1.6.12
+    , tls                      >=1.8.0
 
 test-suite spec
   import:           shared
@@ -176,6 +183,7 @@ test-suite integration
     , network
     , process
     , time
+    , tls
     , unliftio
 
 benchmark parser
