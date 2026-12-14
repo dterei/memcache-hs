@@ -20,11 +20,11 @@ protocol. Authentication uses the text auth-file command.
 -}
 module Database.Memcache.Internal.Socket (
         -- * Types
-        ArithMode(..), Connection, Response(..), StoreMode(..), WireKey(..),
-        crlf,
+        ArithMode(..), Connection, Response(..), StoreMode(..), Transport(..),
+        WireKey(..), crlf,
 
         -- * Operations
-        newConnection, closeConnection, checkIdle,
+        newConnection, newConnectionWith, closeConnection, checkIdle,
         sendRaw,
         recvExact, recvLine, recvRawUntil, recvResponse,
 
@@ -68,8 +68,22 @@ import           Foreign.Ptr               (Ptr)
 import           System.Posix.Types        (CSsize (..))
 #endif
 
--- | A connected Memcached socket and its receive buffer.
-data Connection = Connection N.Socket (IORef ByteString)
+-- | A connected Memcached socket, the transport that carries bytes over it,
+-- and the receive buffer.
+data Connection = Connection N.Socket Transport (IORef ByteString)
+
+-- | How a connection sends, receives and closes: on its socket directly, or
+-- through a layer over the socket.
+data Transport = Transport
+  -- | Send all the bytes.
+  { transportSend :: ByteString -> IO ()
+  -- | Receive at most the given number of bytes, if the transport can limit
+  -- them, or none once the peer has closed the connection.
+  , transportRecv :: Int -> IO ByteString
+  -- | Close the connection and its socket. It mustn't block or throw: the
+  -- pool closes connections with exceptions masked.
+  , transportClose :: IO ()
+  }
 
 -- | A decoded Meta Text response.
 data Response = Response
@@ -91,11 +105,22 @@ data Response = Response
 -- check the server's version before sending it 'storeRequest',
 -- 'setManyRequest' or 'modifyRequest'.
 newConnection :: N.Socket -> IO Connection
-newConnection s = Connection s <$> newIORef B.empty
+newConnection s = newConnectionWith s Transport
+  { transportSend = N.sendAll s
+  , transportRecv = N.recv s
+  , transportClose = N.close s
+  }
 
--- | Close the underlying socket.
+-- | Like 'newConnection', but sending and receiving through the given
+-- transport, which runs over the socket and closes it. 'checkIdle' still
+-- looks at the socket itself, so it can't see bytes the transport has read
+-- but not yet returned.
+newConnectionWith :: N.Socket -> Transport -> IO Connection
+newConnectionWith s transport = Connection s transport <$> newIORef B.empty
+
+-- | Close the connection and its socket.
 closeConnection :: Connection -> IO ()
-closeConnection (Connection s _) = N.close s
+closeConnection (Connection _ transport _) = transportClose transport
 
 -- | Check, without waiting, that the connection is as a finished exchange
 -- leaves it: everything the server sent has been read, and the server hasn't
@@ -113,7 +138,7 @@ closeConnection (Connection s _) = N.close s
 -- without telling either end, or one the server closes after the check.
 -- On Windows it only checks the bytes already read from the socket.
 checkIdle :: Connection -> IO ()
-checkIdle (Connection s ref) = do
+checkIdle (Connection s _ ref) = do
   buffered <- readIORef ref
   waiting <- if B.null buffered then peekSocket s else return (Just (B.length buffered))
   case waiting of
@@ -149,9 +174,9 @@ foreign import capi "sys/socket.h value MSG_PEEK" msgPeek :: CInt
 foreign import capi "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
 #endif
 
--- | Send raw bytes on the underlying socket.
+-- | Send raw bytes on the connection.
 sendRaw :: Connection -> ByteString -> IO ()
-sendRaw (Connection s _) = N.sendAll s
+sendRaw (Connection _ transport _) = transportSend transport
 
 -- | Receive and decode one Meta Text response.
 --
@@ -320,8 +345,8 @@ maxRawLength :: Int
 maxRawLength = 1024 * 1024
 
 readChunk :: Int -> Connection -> IO ()
-readChunk n (Connection s ref) = do
-  chunk <- N.recv s (max 4096 (min maxRecvSize n))
+readChunk n (Connection _ transport ref) = do
+  chunk <- transportRecv transport (max 4096 (min maxRecvSize n))
   if B.null chunk then throwIO eofError else modifyIORef' ref (<> chunk)
 
 -- | Largest single receive. 'N.recv' allocates a buffer of the full requested
@@ -331,10 +356,10 @@ maxRecvSize :: Int
 maxRecvSize = 64 * 1024
 
 readBuffer :: Connection -> IO ByteString
-readBuffer (Connection _ ref) = readIORef ref
+readBuffer (Connection _ _ ref) = readIORef ref
 
 writeBuffer :: Connection -> ByteString -> IO ()
-writeBuffer (Connection _ ref) = writeIORef ref
+writeBuffer (Connection _ _ ref) = writeIORef ref
 
 eofError :: MemcacheError
 eofError = ProtocolError UnexpectedEOF { protocolError = "" }
