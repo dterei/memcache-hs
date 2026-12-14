@@ -147,7 +147,7 @@ import qualified Data.Vector              as V
 import           System.Timeout
 import           UnliftIO.Exception       (Exception, SomeException, fromException, handle, throwIO, try)
 import           Database.Memcache.Internal.Socket (Response(..), WireKey, checkIdle, encodeKey, noOpRequest,
-                                                    recvResponse, responseStatus, sendRaw)
+                                                    recvResponse, responseStatus, sendRaw, sendRequests)
 
 -- | Number of times to retry an operation against a server after its first
 -- attempt fails, before giving up (see 'optsServerRetries').
@@ -618,10 +618,11 @@ keyedBatchOp c requests = do
     -- so the server's replies cannot fill the socket buffers while we are
     -- still writing, which would deadlock both ends until the op times out.
     -- Each reply has a timeout of its own, which recvUntilMN starts once it
-    -- has read the reply before.
+    -- has read the reply before. The requests go as a list, so that over TLS
+    -- each record holds whole requests or part of just one.
     runBatch server items = retryOp c server PerReply $ \_ server' restartTimeout ->
       withSocket server' $ \connection -> do
-        sendRaw connection (B.concat (map request items ++ [noOpRequest]))
+        sendRequests connection (map request items ++ [noOpRequest])
         recvUntilMN restartTimeout connection items []
 
     -- memcached answers in order, so each reply must carry the opaque of a

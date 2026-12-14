@@ -25,7 +25,7 @@ module Database.Memcache.Internal.Socket (
 
         -- * Operations
         newConnection, newConnectionWith, closeConnection, checkIdle,
-        sendRaw,
+        sendRaw, sendRequests,
         recvExact, recvLine, recvRawUntil, recvResponse,
 
         -- * Response readers
@@ -75,8 +75,8 @@ data Connection = Connection N.Socket Transport (IORef ByteString)
 -- | How a connection sends, receives and closes: on its socket directly, or
 -- through a layer over the socket.
 data Transport = Transport
-  -- | Send all the bytes.
-  { transportSend :: ByteString -> IO ()
+  -- | Send the requests, in order.
+  { transportSend :: [ByteString] -> IO ()
   -- | Receive at most the given number of bytes, if the transport can limit
   -- them, or none once the peer has closed the connection.
   , transportRecv :: Int -> IO ByteString
@@ -106,7 +106,7 @@ data Response = Response
 -- 'setManyRequest' or 'modifyRequest'.
 newConnection :: N.Socket -> IO Connection
 newConnection s = newConnectionWith s Transport
-  { transportSend = N.sendAll s
+  { transportSend = N.sendAll s . B.concat
   , transportRecv = N.recv s
   , transportClose = N.close s
   }
@@ -176,9 +176,15 @@ foreign import capi "sys/socket.h value MSG_PEEK" msgPeek :: CInt
 foreign import capi "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
 #endif
 
--- | Send raw bytes on the connection.
+-- | Send a request on the connection.
 sendRaw :: Connection -> ByteString -> IO ()
-sendRaw (Connection _ transport _) = transportSend transport
+sendRaw connection request = sendRequests connection [request]
+
+-- | Send requests on the connection, in order. A transport may use the
+-- boundaries between them: over TLS, each record holds whole requests or part
+-- of just one.
+sendRequests :: Connection -> [ByteString] -> IO ()
+sendRequests (Connection _ transport _) = transportSend transport
 
 -- | Receive and decode one Meta Text response.
 --
