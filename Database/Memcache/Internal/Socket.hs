@@ -128,7 +128,9 @@ closeConnection (Connection _ transport _) = transportClose transport
 -- closed it ('UnexpectedEOF') or reset it (an
 -- t'Control.Exception.IOException'), and throws 'UnexpectedResponse' if bytes
 -- are waiting to be read, which would be taken as the reply to the next
--- request.
+-- request. Over TLS, memcached sends a @close_notify@ alert before it closes
+-- the connection, so then this throws 'UnexpectedResponse' rather than
+-- 'UnexpectedEOF'.
 --
 -- Use it on a connection taken from a pool before sending a request that
 -- mustn't be sent twice. memcached closes idle connections when it restarts

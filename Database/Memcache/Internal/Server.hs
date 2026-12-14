@@ -31,7 +31,7 @@ server's 'failed' timestamp is used by cluster retry handling.
 module Database.Memcache.Internal.Server (
       -- * Server
         Server(sid, failed), serverHost, serverPort, newServerDefault,
-        withSocket, close, closeAll,
+        newServerWith, withSocket, close, closeAll,
 
       -- * ServerOptions
         ServerOptions(..), defaultServerOptions
@@ -116,7 +116,16 @@ instance Default ServerOptions where
 
 -- | Create a server using the default socket-pool implementation.
 newServerDefault :: ServerOptions -> ServerSpec -> IO Server
-newServerDefault serverOptions ServerSpec{..} = do
+newServerDefault = newServerWith newConnection
+
+-- | Like 'newServerDefault', but each new connection is made from its
+-- connected socket by the given function, such as
+-- 'Database.Memcache.Internal.TLS.connectTLS' for the server's host, rather
+-- than by 'newConnection'. It runs within the attempt's time, before the
+-- connection authenticates and checks the server's version, and the socket
+-- is closed if it throws.
+newServerWith :: (S.Socket -> IO Connection) -> ServerOptions -> ServerSpec -> IO Server
+newServerWith fromSock serverOptions ServerSpec{..} = do
     fat <- newIORef 0
     gen <- newIORef 0
     pSock <- getNewPool serverOptions
@@ -131,6 +140,7 @@ newServerDefault serverOptions ServerSpec{..} = do
         , generation = gen
         , slotTaken = Nothing
         , hostLookup = hl
+        , fromSocket = fromSock
         }
   where
     serverHash = hash (ssHost, ssPort)
@@ -171,7 +181,8 @@ withSocket svr act = mask $ \restore -> do
         _ -> do
           releaseSlot slot
           writeIORef slot Nothing
-          res <- connectTagged (generation svr) (hostLookup svr) (ServerSpec (addr svr) (port svr) (auth svr))
+          res <- connectTagged (generation svr) (hostLookup svr) (fromSocket svr)
+            (ServerSpec (addr svr) (port svr) (auth svr))
           writeIORef slot (Just res)
           connectionIn slot
 
@@ -221,14 +232,14 @@ releaseSlot :: Slot -> IO ()
 releaseSlot slot = readIORef slot >>= mapM_ (releaseSocket . snd)
 
 -- | Open a connection, paired with the generation current when it was opened.
-connectTagged :: IORef Int -> Lookup -> ServerSpec -> IO (Int, Connection)
-connectTagged gen hl ss = do
+connectTagged :: IORef Int -> Lookup -> (S.Socket -> IO Connection) -> ServerSpec -> IO (Int, Connection)
+connectTagged gen hl fromSock ss = do
     born <- atomicModifyIORef' gen (\g -> (g, g))
-    conn <- connectSocket hl ss
+    conn <- connectSocket hl fromSock ss
     return (born, conn)
 
-connectSocket :: Lookup -> ServerSpec -> IO Connection
-connectSocket hl ServerSpec{..} = do
+connectSocket :: Lookup -> (S.Socket -> IO Connection) -> ServerSpec -> IO Connection
+connectSocket hl fromSock ServerSpec{..} = do
     addr:addrs <- addressesOf hl getAddrInfo ssHost ssPort
     bracketOnError
         (connectFirst addr addrs)
@@ -239,7 +250,7 @@ connectSocket hl ServerSpec{..} = do
             when (S.addrFamily addr /= S.AF_UNIX) $ do
                 S.setSocketOption s S.KeepAlive 1
                 S.setSocketOption s S.NoDelay 1
-            buffered <- newConnection s
+            buffered <- fromSock s
             authenticate buffered ssAuth
             checkVersion buffered
             return buffered

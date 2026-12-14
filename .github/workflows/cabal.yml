@@ -55,11 +55,14 @@ jobs:
           cabal-version: latest
       # The runner image also lists Microsoft's apt repository, which nothing
       # here needs and which sometimes fails apt-get update on its own.
-      - name: Install memcached
+      #
+      # tls 2.1.7 and later need zlib's headers, which pkg-config finds, and
+      # the TLS tests make their certificates with openssl.
+      - name: Install memcached, openssl and zlib
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
-          sudo apt-get install -y memcached
+          sudo apt-get install -y memcached openssl pkg-config zlib1g-dev
       # The hsc2hs wrapper in the GHC 9.2 and 9.4 binary distributions passes
       # -fuse-ld=gold to gcc. Ubuntu 26.04's binutils no longer includes gold, so
       # building a package with .hsc files, such as network, fails with
@@ -111,9 +114,11 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
           sudo apt-get install -y binutils-gold
+      # tls 1.8.0 puts no lower bound on unix-time, whose oldest versions
+      # don't build.
       - name: Plan
         run: |
-          cabal configure --prefer-oldest
+          cabal configure --prefer-oldest --constraint='unix-time >= 0.4.11'
           cabal build lib:memcache --dry-run
       - id: os
         run: . /etc/os-release && echo "release=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
@@ -148,11 +153,14 @@ jobs:
           cabal-version: latest
       # The runner image also lists Microsoft's apt repository, which nothing
       # here needs and which sometimes fails apt-get update on its own.
-      - name: Install memcached
+      #
+      # tls 2.1.7 and later need zlib's headers, which pkg-config finds, and
+      # the TLS tests make their certificates with openssl.
+      - name: Install memcached, openssl and zlib
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
-          sudo apt-get install -y memcached
+          sudo apt-get install -y memcached openssl pkg-config zlib1g-dev
       - run: cabal check
       - name: Unpack the source distribution
         run: |

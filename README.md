@@ -425,6 +425,9 @@ There are two test suites:
 - `integration` starts its own `memcached` servers on free local ports and
   tests against them, so it needs memcached 1.6.13 or newer on your `PATH`.
   Without it, the suite reports a single pending test instead of failing.
+  Its TLS tests are pending unless memcached was built with TLS (`memcached -h`
+  lists `--enable-ssl`) and the `openssl` command, which makes their
+  certificates, is on your `PATH` too.
   With 1.6.10 to 1.6.12, which the library accepts, two of its tests fail,
   as those servers answer an `append` or `prepend` with the version the
   request carried, or 0, rather than the new one.
