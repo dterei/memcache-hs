@@ -16,12 +16,14 @@ Connections to memcached over TLS, which it serves with @-Z@, through the
 @tls@ package. The server's certificate is always checked.
 -}
 module Database.Memcache.Internal.TLS (
-        TLSSettings, loadTLSSettings, connectTLS
+        TLSSettings, loadTLSSettings, connectTLS, packRequests
     ) where
 
 import           Database.Memcache.Internal.Socket (Connection, Transport (..), newConnectionWith)
 
 import           Control.Monad              (when)
+import           Data.Bifunctor             (first)
+import           Data.ByteString            (ByteString)
 import qualified Data.ByteString            as B
 import qualified Data.ByteString.Lazy       as BL
 import           Data.Char                  (isDigit)
@@ -90,7 +92,7 @@ connectTLS (TLSSettings store serverName credential) host sock = do
     context <- TLS.contextNew sock params
     TLS.handshake context
     newConnectionWith sock Transport
-        { transportSend = TLS.sendData context . BL.fromStrict
+        { transportSend = TLS.sendData context . BL.fromChunks . packRequests
         -- A record at a time, whatever the size asked for.
         , transportRecv = const (TLS.recvData context)
         , transportClose = TLS.contextClose context
@@ -116,6 +118,31 @@ connectTLS (TLSSettings store serverName credential) host sock = do
             , TLS.supportedCiphers = filter forwardSecretAEAD ciphersuite_strong
             }
         }
+
+-- | Pack consecutive requests greedily into chunks of at most 16 KiB, the
+-- most a TLS record holds; a longer request is a chunk of its own.
+-- 'TLS.sendData' sends each chunk in records of its own, so each record holds
+-- whole requests or part of just one. memcached needs that to pipeline
+-- requests over TLS. Otherwise it can read just part of a record and wait on
+-- the socket while OpenSSL holds the rest, so the batch stalls: before 1.6.39
+-- when it reads the rest of a value straight from the connection, and still
+-- in 1.6.47 when it reads a record while its 16 KiB read buffer holds the
+-- start of a request.
+packRequests :: [ByteString] -> [ByteString]
+packRequests [] = []
+packRequests (request : requests) = B.concat (request : more) : packRequests rest
+  where
+    (more, rest) = fill (B.length request) requests
+    fill size (next : others)
+      | size' <= maxRecordSize = first (next :) (fill size' others)
+      where size' = size + B.length next
+    fill _ others = ([], others)
+
+-- | The most data a TLS record holds. tls cuts a longer chunk into records of
+-- this size, as the client negotiates no smaller limit (with
+-- max_fragment_length or record_size_limit).
+maxRecordSize :: Int
+maxRecordSize = 16384
 
 -- | Whether a cipher suite has forward secrecy and authenticated encryption,
 -- as every one in tls 2's @ciphersuite_strong@ does.
