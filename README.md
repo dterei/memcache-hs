@@ -414,9 +414,9 @@ cabal build
 cabal test all
 ```
 
-`stack.yaml` uses Stackage LTS 22.14 (GHC 9.6). The oldest and newest snapshots
-CI tests against have their own files, for example
-`stack --stack-yaml stack-lts-20.26.yaml test` for GHC 9.2.
+`stack.yaml` uses Stackage LTS 22.14 (GHC 9.6), the oldest snapshot CI tests
+against. The newest has its own file:
+`stack --stack-yaml stack-lts-24.60.yaml test` for GHC 9.10.
 
 There are two test suites:
 
