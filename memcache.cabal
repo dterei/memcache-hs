@@ -18,7 +18,8 @@ description:
   servers. When connecting to a cluster, keys are routed by ketama consistent
   hashing, compatible with libmemcached's weighted ketama distribution.
   Timeouts, retrying failed operations, and failover to a different server are
-  all supported, as is Amazon ElastiCache auto discovery.
+  all supported, as is Amazon ElastiCache auto discovery. TLS is supported
+  through @tlsServers@.
 
   Multi-get is supported through the pipelined @getMany@. Keys containing
   whitespace or control bytes are sent using the protocol's base64 binary-key

@@ -48,7 +48,7 @@ we have agreed on a disclosure date.
 This policy covers the `memcache` library. Vulnerabilities in memcached itself
 should be reported to the [memcached project](https://github.com/memcached/memcached).
 
-This library connects to memcached without TLS, so credentials sent for `-Y`
-authentication and all data can be read by anyone on the network path. Run
-memcached on a trusted network. Missing TLS support is a known limitation of
-this library, not a vulnerability.
+A client made without `tlsServers` connects to memcached without TLS, so
+credentials sent for `-Y` authentication and all data can be read by anyone on
+the network path: use TLS, or run memcached on a trusted network. That is by
+design, not a vulnerability.

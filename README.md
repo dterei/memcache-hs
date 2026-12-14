@@ -8,8 +8,8 @@
 
 A client library for a memcached cluster.
 
-It supports the Meta Text memcached protocol and username/password
-authentication. Keys containing whitespace or control bytes are sent using its
+It supports the Meta Text memcached protocol, username/password authentication,
+and [TLS](#tls). Keys containing whitespace or control bytes are sent using its
 base64 binary-key mode. The encoded key must still fit within 250 bytes. It
 supports connecting to a single, or a cluster of memcached servers. When
 connecting to a cluster, keys are routed by ketama consistent hashing,
@@ -82,11 +82,11 @@ main = do
 Keys and values are strict `ByteString`s. Misses are returned as `Nothing`,
 while unexpected failures are thrown as a `MemcacheError` or a network
 `IOException`.
-Settings the client can't use throw an `ErrorCall` instead: server options
-that resource-pool rejects, such as `soNumResources` smaller than
-`soNumStripes` with resource-pool 0.4 or later, when the client is created,
-and a [Unix socket](#unix-sockets) path too long for the system, when an
-operation connects to it.
+Settings the client can't use throw an `ErrorCall` instead: when the client is
+created, server options that resource-pool rejects, such as `soNumResources`
+smaller than `soNumStripes` with resource-pool 0.4 or later, or a Unix socket
+with [TLS](#tls); and when an operation connects, a
+[Unix socket](#unix-sockets) path too long for the system.
 Operations that take a `Maybe Version` send it when it is `Just`, and `cas`
 always sends its `Version`. On a memcached started with `-C`, every version
 is `0`, so `cas` never stores. `increment` and `decrement` create a missing
@@ -164,9 +164,9 @@ The `//` is required. Without it, as in `memcached:cache.example:11211` or
 `parseServerSpec` returns an error rather than the default server.
 
 The server must be started with `-Y <authfile>`, where the auth file holds one
-`username:password` line per user. This library connects without TLS, so
-credentials and all data are sent unencrypted; only rely on them within a
-trusted network.
+`username:password` line per user. Unless the client connects with
+[TLS](#tls), credentials and all data are sent unencrypted, so only rely on
+them within a trusted network.
 
 ### Unix sockets
 
@@ -229,6 +229,42 @@ last, or the client is made again. AWS's own cluster client does the same,
 except that its refreshes don't count the configuration it was made with, so
 the first of them to read a configuration applies it even at a lower or the
 same version.
+
+### TLS
+
+memcached serves TLS when it is built with TLS and started with `-Z` and its
+certificate chain and key, as in
+`memcached -Z -o ssl_chain_cert=server.pem,ssl_key=server.key`. A client
+connects with TLS through `tlsServers`, which reads its files once, and throws
+if one can't be read:
+
+```haskell
+  servers <- M.tlsServers M.def { M.tlsCAFile = Just "/etc/memcached/ca.pem" }
+  mc <- M.newClient [M.ServerSpec "cache1.internal" "11211" M.NoAuth]
+    M.def { M.optsServerSpecsToServers = servers }
+```
+
+The server's certificate must chain to one of the system's CAs, or of those in
+`tlsCAFile` instead, and be for the server's host, or for `tlsServerName`
+instead; nothing turns these checks off. A certificate they refuse, like a
+refused version, isn't retried, and doesn't mark the server as failed. For a
+server that asks for a client certificate, set `tlsClientCert` to the files of
+the certificate chain and key to send.
+
+memcached doesn't serve TLS on a Unix socket, so given one, `newClient` with
+`tlsServers`' hook throws an `ErrorCall`.
+
+For ElastiCache, give `EC.newClient` the same options: the configuration
+endpoint and the nodes it finds then connect with TLS.
+
+With `tls` 2 or later, a new connection to a server that asks for a client
+certificate waits about 30 ms, or three round trips if longer, after a TLS 1.3
+handshake, so keep `optsTimeout` well above that.
+
+For a server given by IP address, set `tlsServerName` to a DNS name its
+certificate lists: an address in the certificate matches only from
+`crypton-x509-validation` 1.6.14, and before 1.10.2 only if the certificate
+lists a DNS name too.
 
 ### Upgrading from 0.5
 

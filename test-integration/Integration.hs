@@ -21,7 +21,6 @@ import qualified Database.Memcache.Internal.Cluster as Cluster
 import qualified Database.Memcache.Internal.Ketama as K
 import qualified Database.Memcache.Internal.Server as Server
 import qualified Database.Memcache.Internal.Socket as Socket
-import qualified Database.Memcache.Internal.TLS as TLS
 import           Database.Memcache.Types  (ServerSpec (..))
 import           Network.Socket           (Family (AF_INET), SocketOption (ReuseAddr),
                                            SocketType (Stream), bind, close, defaultProtocol,
@@ -639,8 +638,8 @@ elastiCacheSpecs port =
 tlsSpecs :: FilePath -> Int -> Int -> FilePath -> Either String Certificates -> Spec
 tlsSpecs executable plainPort authPort authfile certificates = do
   it "runs single-key operations" $ serving False [] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port M.NoAuth
     version <- M.version client
     version `shouldSatisfy` (not . B.null)
     cas <- M.set client "integration-tls" "middle" 7 0
@@ -657,8 +656,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
     M.quit client
 
   it "runs batches" $ serving False [] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port M.NoAuth
     let keys = ["integration-tls-many", "integration tls many", "integration-tls-many-3"]
     versions <- M.setMany client [(key, key, 0, 0) | key <- keys]
     map fst versions `shouldBe` keys
@@ -677,8 +676,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
         , ("3 values longer than a record", replicate 3 20000)
         , ("values of about 16 KiB and 8 KiB", concat [[16320 + i, 8120 + i, 8120 + i] | i <- [0 .. 32]]) ] $
     \(name, sizes) -> it ("runs batches of " <> name) $ serving False [] $ \certs port -> do
-      settings <- trusting certs Nothing Nothing
-      client <- tlsClient settings "localhost" port M.NoAuth
+      servers <- trusting certs Nothing Nothing
+      client <- tlsClient servers "localhost" port M.NoAuth
       let keyFor i = B.pack ("integration-tls-" <> show (length sizes) <> "-" <> show i)
           items = [(keyFor i, B.replicate size 'v') | (i, size) <- zip [1 :: Int ..] sizes]
           keys = map fst items
@@ -693,8 +692,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   -- line runs across records. Each of these batches nearly fills two records;
   -- cut into records regardless of their requests, about a third would stall.
   it "runs getMany batches that fill two records" $ serving False [] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port M.NoAuth
     forM_ [100 .. 160] $ \len -> do
       let keyFor i = B.take len (B.pack ("integration-tls-" <> show len <> "-" <> show i <> "-") <> B.replicate len 'k')
           -- One batch: it holds up to 256 requests, plus the no-op.
@@ -705,8 +704,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
 
   -- A value longer than a TLS record, which holds at most 16 KiB.
   it "roundtrips a large value, reads stats and flushes" $ serving False [] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port M.NoAuth
     let value = B.replicate 100000 'x'
     version <- M.set client "integration-tls-large" value 0 0
     M.get client "integration-tls-large" `shouldReturn` Just (value, 0, version)
@@ -717,26 +716,35 @@ tlsSpecs executable plainPort authPort authfile certificates = do
     M.quit client
 
   it "authenticates" $ serving False ["-Y", authfile] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port (M.Auth "user" "secret")
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port (M.Auth "user" "secret")
     _ <- M.set client "integration-tls-auth" "value" 0 0
     fmap first <$> M.get client "integration-tls-auth" `shouldReturn` Just "value"
-    wrong <- tlsClient settings "localhost" port (M.Auth "user" "wrong")
+    wrong <- tlsClient servers "localhost" port (M.Auth "user" "wrong")
     M.get wrong "integration-tls-auth" `shouldThrow` (== M.OpError M.TextAuthFail)
     M.quit client
+
+  -- memcached answers ElastiCache's config command with ERROR, which the
+  -- client reads only through a TLS connection to the endpoint.
+  it "connects to an ElastiCache endpoint through TLS" $ serving False [] $ \certs port -> do
+    servers <- trusting certs Nothing Nothing
+    endpoint <- either fail pure $
+      EC.parseConfigurationEndpoint ("memcached://localhost:" <> show port <> "/x.cfg")
+    timeout 5000000 (EC.newClient M.def { M.optsServerSpecsToServers = servers } endpoint 3600)
+      `shouldThrow` (== M.DiscoveryError "Configuration endpoint replied: ERROR")
 
   -- memcached sends a close_notify alert before it closes a connection that
   -- sat idle for too long, which the check before an add finds waiting.
   it "sends an add on a new connection once the server has closed the idle one" $
     serving False ["-o", "idle_timeout=1"] $ \certs port -> do
-      settings <- trusting certs Nothing Nothing
+      servers <- trusting certs Nothing Nothing
       client <- M.newClient [ServerSpec "localhost" (show port) M.NoAuth]
-        M.def { M.optsServerRetries = 1, M.optsServerSpecsToServers = viaTLS settings }
+        M.def { M.optsServerRetries = 1, M.optsServerSpecsToServers = servers }
       [server] <- toList <$> Cluster.getServers client
       _ <- M.set client "integration-tls-idle" "value" 0 0
       -- memcached looks for idle connections about once a second. Another
       -- client, kept busy, sees when it has closed the first one's.
-      other <- tlsClient settings "localhost" port M.NoAuth
+      other <- tlsClient servers "localhost" port M.NoAuth
       let waitClosed attempts = do
             [(_, stats)] <- M.stats other Nothing
             let kicks = lookup "idle_kicks" stats
@@ -751,8 +759,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
 
   -- The server's certificate is for localhost, not 127.0.0.1.
   it "checks the certificate for the server name given instead of the host" $ serving False [] $ \certs port -> do
-    settings <- trusting certs (Just "localhost") Nothing
-    client <- tlsClient settings "127.0.0.1" port M.NoAuth
+    servers <- trusting certs (Just "localhost") Nothing
+    client <- tlsClient servers "127.0.0.1" port M.NoAuth
     _ <- M.set client "integration-tls-name" "value" 0 0
     fmap first <$> M.get client "integration-tls-name" `shouldReturn` Just "value"
     M.quit client
@@ -763,34 +771,34 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   -- A refused certificate is the client's fault, like refused credentials.
   it "refuses a certificate for another name, without marking the server failed" $
     serving False [] $ \certs port -> do
-      settings <- trusting certs (Just "memcached.invalid") Nothing
-      client <- tlsClient settings "localhost" port M.NoAuth
+      servers <- trusting certs (Just "memcached.invalid") Nothing
+      client <- tlsClient servers "localhost" port M.NoAuth
       [server] <- toList <$> Cluster.getServers client
       M.version client `shouldThrow` certificateRefused "NameMismatch \"memcached.invalid\""
       readIORef (Server.failed server) `shouldReturn` 0
 
   it "refuses a certificate from a CA it doesn't trust" $ serving False [] $ \_ port -> do
     -- The system's CAs, which don't include the run's.
-    loaded <- tryIO (TLS.loadTLSSettings Nothing Nothing Nothing)
+    loaded <- tryIO (M.tlsServers M.def)
     case loaded of
       Left err -> pendingWith (displayException err)
-      Right settings -> do
-        client <- tlsClient settings "localhost" port M.NoAuth
+      Right servers -> do
+        client <- tlsClient servers "localhost" port M.NoAuth
         M.version client `shouldThrow` certificateRefused "UnknownCA"
 
   -- The client's certificate is from the run's CA and for localhost too, but
   -- only for client authentication.
   it "refuses a certificate that isn't for a server" $ servingWith clientCert False [] $ \certs port -> do
-    settings <- trusting certs Nothing Nothing
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing Nothing
+    client <- tlsClient servers "localhost" port M.NoAuth
     M.version client `shouldThrow` certificateRefused "LeafKeyPurposeNotAllowed"
 
   -- tls checks this itself too, but only after its hook that checks the
   -- certificate, and throws its own exception.
   it "refuses a certificate whose key may not sign, without marking the server failed" $
     servingWith encipheringCert False [] $ \certs port -> do
-      settings <- trusting certs Nothing Nothing
-      client <- tlsClient settings "localhost" port M.NoAuth
+      servers <- trusting certs Nothing Nothing
+      client <- tlsClient servers "localhost" port M.NoAuth
       [server] <- toList <$> Cluster.getServers client
       M.version client `shouldThrow` certificateRefused "LeafKeyUsageNotAllowed"
       readIORef (Server.failed server) `shouldReturn` 0
@@ -800,8 +808,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   -- isn't for a client. Under TLS 1.3, memcached refuses them after the
   -- handshake, which tls before 2.0 learns of only from the first exchange.
   it "sends a client certificate to a server that requires one" $ serving True [] $ \certs port -> do
-    settings <- trusting certs Nothing (Just (clientCert certs))
-    client <- tlsClient settings "localhost" port M.NoAuth
+    servers <- trusting certs Nothing (Just (clientCert certs))
+    client <- tlsClient servers "localhost" port M.NoAuth
     _ <- M.set client "integration-tls-client" "value" 0 0
     fmap first <$> M.get client "integration-tls-client" `shouldReturn` Just "value"
     M.quit client
@@ -817,9 +825,9 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   -- that took the certificate, fails tls's integrity check instead.
   it "throws a TLS failure while the server could still refuse the client certificate as an IOException" $
     serving True [] $ \certs port -> withCorruptingProxy True port $ \proxyPort _ -> do
-      settings <- trusting certs Nothing (Just (clientCert certs))
+      servers <- trusting certs Nothing (Just (clientCert certs))
       client <- M.newClient [ServerSpec "localhost" (show proxyPort) M.NoAuth]
-        M.def { M.optsServerRetries = 1, M.optsServerSpecsToServers = viaTLS settings }
+        M.def { M.optsServerRetries = 1, M.optsServerSpecsToServers = servers }
       [server] <- toList <$> Cluster.getServers client
       M.version client `shouldThrow` ((== "TLS") . ioeGetLocation)
       readIORef (Server.failed server) >>= (`shouldNotBe` 0)
@@ -833,12 +841,12 @@ tlsSpecs executable plainPort authPort authfile certificates = do
           , M.BadCommand "unauthenticated in reply to the TLS handshake; the port isn't serving TLS" ) ] $
     \(name, mode, plaintext, err) ->
       it ("throws " <> name <> " naming TLS for a port that isn't serving TLS" <> mode) $ do
-        loaded <- tryIO (TLS.loadTLSSettings Nothing Nothing Nothing)
+        loaded <- tryIO (M.tlsServers M.def)
         case loaded of
           Left reason -> pendingWith (displayException reason)
-          Right settings -> do
+          Right servers -> do
             client <- M.newClient [ServerSpec "127.0.0.1" (show plaintext) M.NoAuth]
-              M.def { M.optsServerRetries = 5, M.optsServerSpecsToServers = viaTLS settings }
+              M.def { M.optsServerRetries = 5, M.optsServerSpecsToServers = servers }
             [server] <- toList <$> Cluster.getServers client
             M.version client `shouldThrow` (== M.ProtocolError err)
             readIORef (Server.failed server) `shouldReturn` 0
@@ -849,8 +857,8 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   it "counts a server at its connection limit against it" $
     servingAndPort serverCert False (\held -> ["-c", "64", "-l", "notls:127.0.0.1:" <> show held]) $
       \certs port held -> do
-        settings <- trusting certs Nothing Nothing
-        client <- tlsClient settings "localhost" port M.NoAuth
+        servers <- trusting certs Nothing Nothing
+        client <- tlsClient servers "localhost" port M.NoAuth
         [server] <- toList <$> Cluster.getServers client
         withConnectionsHeld held $ do
           M.get client "integration-tls-limit"
@@ -860,9 +868,9 @@ tlsSpecs executable plainPort authPort authfile certificates = do
   -- A record changed on the way fails tls's integrity check.
   it "throws a TLS failure after the handshake as an IOException" $ serving False [] $ \certs port ->
     withCorruptingProxy False port $ \proxyPort corruptNext -> do
-      settings <- trusting certs Nothing Nothing
+      servers <- trusting certs Nothing Nothing
       client <- M.newClient [ServerSpec "localhost" (show proxyPort) M.NoAuth]
-        M.def { M.optsServerRetries = 0, M.optsServerSpecsToServers = viaTLS settings }
+        M.def { M.optsServerRetries = 0, M.optsServerSpecsToServers = servers }
       _ <- M.set client "integration-tls-corrupt" "value" 0 0
       corruptNext
       M.get client "integration-tls-corrupt" `shouldThrow` ((== "TLS") . ioeGetLocation)
@@ -884,9 +892,10 @@ tlsSpecs executable plainPort authPort authfile certificates = do
             <> if requireCert then ["ssl_ca_cert=" <> caFile certs, "ssl_verify_mode=2"] else []
       withMemcachedAndPort executable (\other -> ["-Z", "-o", intercalate "," options] <> args other) $
         \(port, other, _) -> test certs port other
-  -- Settings that trust the run's CA, with the server name and client
+  -- Servers that trust the run's CA, with the server name and client
   -- certificate given.
-  trusting certs = TLS.loadTLSSettings (Just (caFile certs))
+  trusting certs name cert =
+    M.tlsServers M.def { M.tlsCAFile = Just (caFile certs), M.tlsServerName = name, M.tlsClientCert = cert }
 
 newClient :: Int -> IO M.Client
 newClient port = do
@@ -1125,15 +1134,10 @@ makeCertificates openssl dir = do
     unless (status == ExitSuccess) $ fail $ unwords ("openssl" : args) <> " failed: " <> err
 
 -- | A client of the memcached at the host and port that connects with TLS,
--- using the settings.
-tlsClient :: TLS.TLSSettings -> N.HostName -> Int -> M.Authentication -> IO M.Client
-tlsClient settings host port auth =
-  M.newClient [ServerSpec host (show port) auth] M.def { M.optsServerSpecsToServers = viaTLS settings }
-
--- | Servers that connect with TLS, using the settings, for
--- 'M.optsServerSpecsToServers'.
-viaTLS :: TLS.TLSSettings -> Server.ServerOptions -> [ServerSpec] -> IO [Server.Server]
-viaTLS settings opts = mapM (\spec -> Server.newServerWith (TLS.connectTLS settings (ssHost spec)) opts spec)
+-- through servers from 'M.tlsServers'.
+tlsClient :: (M.ServerOptions -> [ServerSpec] -> IO [M.Server]) -> N.HostName -> Int -> M.Authentication -> IO M.Client
+tlsClient servers host port auth =
+  M.newClient [ServerSpec host (show port) auth] M.def { M.optsServerSpecsToServers = servers }
 
 -- | The refusal of the server's certificate, for the reason given.
 certificateRefused :: String -> M.MemcacheError -> Bool
