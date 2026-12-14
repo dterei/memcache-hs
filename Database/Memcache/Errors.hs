@@ -27,11 +27,11 @@ import           UnliftIO.Exception
 
 -- | The exceptions that a Memcached client throws, other than an
 -- 'IOException' from the network and those below. Settings the client can't
--- use throw an @ErrorCall@: server options that resource-pool rejects, such
--- as 'Database.Memcache.Client.soNumResources' smaller than
--- 'Database.Memcache.Client.soNumStripes' with resource-pool 0.4 or later,
--- when a client is created, and a Unix socket path too long for the system,
--- when an operation connects to it.
+-- use throw an @ErrorCall@: when a client is created, server options that
+-- resource-pool rejects, such as 'Database.Memcache.Client.soNumResources'
+-- smaller than 'Database.Memcache.Client.soNumStripes' with resource-pool 0.4
+-- or later, or a Unix socket with 'Database.Memcache.Client.tlsServers'; and
+-- when an operation connects, a Unix socket path too long for the system.
 --
 -- 'displayException' gives a one-line message for logs and users, such as
 -- @memcached operation failed: key not found@. Any detail, such as text the

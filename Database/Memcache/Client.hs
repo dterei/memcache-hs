@@ -34,10 +34,11 @@ binary and UDP protocols on the server.
 Expected return values (like misses) are returned as part of the return type,
 while unexpected errors are thrown as exceptions. Exceptions are either of type
 'MemcacheError' or an 'IO' exception thrown by the network. Settings the client
-can't use throw an @ErrorCall@ instead: server options that resource-pool
-rejects, such as 'soNumResources' smaller than 'soNumStripes' with
-resource-pool 0.4 or later, when a client is created, and a Unix socket path
-too long for the system, when an operation connects to it.
+can't use throw an @ErrorCall@ instead: when a client is created, server
+options that resource-pool rejects, such as 'soNumResources' smaller than
+'soNumStripes' with resource-pool 0.4 or later, or a Unix socket with
+'tlsServers'; and when an operation connects, a Unix socket path too long for
+the system.
 
 We support the following logic for handling failure in operations:
 
@@ -170,8 +171,8 @@ module Database.Memcache.Client (
         newClient, Client, ServerSpec(..), defaultServerSpec, parseServerSpec,
         Options(..), defaultOptions, Authentication(..), Username, Password,
         -- | 'def' from "Data.Default" gives the same values as
-        -- 'defaultServerSpec', 'defaultOptions' and 'defaultServerOptions',
-        -- picked by the type it is used at.
+        -- 'defaultServerSpec', 'defaultOptions', 'defaultServerOptions' and
+        -- 'defaultTLSOptions', picked by the type it is used at.
         def,
         quit, withClient,
 
@@ -181,6 +182,9 @@ module Database.Memcache.Client (
         -- ** Routing
         -- | The default 'optsGetServerForKey', and what a custom one can use.
         ketamaServerForKey, getServers, isAlive, serverHost, serverPort,
+
+        -- * TLS
+        TLSOptions, tlsCAFile, tlsServerName, tlsClientCert, defaultTLSOptions, tlsServers,
 
         -- * Fields & Values
         Key, Value, Initial, Delta, Expiration, Flags, Version,
@@ -210,6 +214,8 @@ import           Database.Memcache.Errors
 import           Database.Memcache.Internal.Cluster
 import           Database.Memcache.Internal.Server
 import           Database.Memcache.Internal.Socket
+import           Database.Memcache.Internal.TLS (TLSOptions, defaultTLSOptions, tlsCAFile, tlsClientCert,
+                                                 tlsServerName, tlsServers)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (cStopRefresh))
 import           Database.Memcache.Util    (maxValueLength)
