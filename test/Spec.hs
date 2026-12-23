@@ -38,7 +38,7 @@ import           Data.Either               (isLeft, isRight)
 import           Data.Foldable             (toList)
 import           Data.IORef                (atomicModifyIORef', newIORef, readIORef,
                                             writeIORef)
-import           Data.List                 (find, isInfixOf, isPrefixOf, nub)
+import           Data.List                 (find, isInfixOf, isPrefixOf, nub, sort)
 import           Foreign.Marshal.Alloc     (mallocBytes)
 import           GHC.Clock                 (getMonotonicTime)
 import           GHC.Conc                  (ThreadStatus (..), getAllocationCounter, threadStatus)
@@ -3431,6 +3431,22 @@ main = hspec $ do
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
 
   describe "TLS" $ do
+    prop "packs consecutive requests greedily into chunks of at most 16 KiB" $
+      forAllShow requestsGen (show . map B.length) $ \requests ->
+        let chunks = TLS.packRequests requests
+        in counterexample ("chunk lengths: " <> show (map B.length chunks)) $
+          case runsOfLengths (map B.length chunks) requests of
+            Nothing -> counterexample "a chunk ends inside a request" False
+            Just runs -> conjoin
+              [ counterexample "the bytes differ" $ B.concat chunks == B.concat requests
+              , counterexample "a chunk isn't its run of requests" $
+                  map B.concat runs == chunks && not (any null runs)
+              , counterexample "a chunk of several requests is over 16 KiB" $
+                  and [B.length chunk <= 16384 | (chunk, _ : _ : _) <- zip chunks runs]
+              , counterexample "a chunk had room for the next request" $
+                  and [B.length chunk + B.length next > 16384 | (chunk, next : _) <- zip chunks (drop 1 runs)]
+              ]
+
     -- The listener never takes the connection, so the handshake's reply
     -- never comes. The handshake runs with exceptions masked, as connecting
     -- does, and the attempt's timeout must still end it, as a server
@@ -5044,6 +5060,35 @@ atPort :: N.PortNumber -> N.SockAddr -> N.SockAddr
 atPort port (N.SockAddrInet _ host) = N.SockAddrInet port host
 atPort port (N.SockAddrInet6 _ flow host scope) = N.SockAddrInet6 port flow host scope
 atPort _ address = address
+
+-- | Requests to pack into TLS records, each filled with a byte that differs
+-- from its neighbours', of up to about three times the 16 KiB a record holds.
+-- Some are within a byte of 16 KiB, and some come in runs that together are
+-- within two bytes of it.
+requestsGen :: Gen [B.ByteString]
+requestsGen = zipWith request [0 ..] . concat <$> listOf (oneof [nearRecord, (: []) <$> size])
+  where
+    request i n = B.replicate n (fromIntegral (i :: Int))
+    size = frequency [(4, choose (1, 300)), (1, choose (16383, 16385)), (1, choose (16386, 50000))]
+    nearRecord = do
+      target <- choose (16382, 16386)
+      cuts <- nub . sort <$> resize 4 (listOf (choose (1, target - 1)))
+      return (zipWith (-) (cuts ++ [target]) (0 : cuts))
+
+-- | Split requests into consecutive runs of the given lengths in bytes, or
+-- 'Nothing' if a run would end inside a request or requests are left over.
+runsOfLengths :: [Int] -> [B.ByteString] -> Maybe [[B.ByteString]]
+runsOfLengths [] [] = Just []
+runsOfLengths (len : lens) requests = do
+  (run, rest) <- takeRun len requests
+  (run :) <$> runsOfLengths lens rest
+  where
+    takeRun 0 rest = Just ([], rest)
+    takeRun n (r : rs) | B.length r <= n = do
+      (run, rest) <- takeRun (n - B.length r) rs
+      Just (r : run, rest)
+    takeRun _ _ = Nothing
+runsOfLengths _ _ = Nothing
 
 -- | Keys of up to 260 arbitrary bytes, biased towards safe ones.
 keyGen :: Gen B.ByteString

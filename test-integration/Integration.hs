@@ -17,6 +17,7 @@ import qualified Database.Memcache.ElastiCacheClient as EC
 import qualified Database.Memcache.Internal.Cluster as Cluster
 import qualified Database.Memcache.Internal.Ketama as K
 import qualified Database.Memcache.Internal.Server as Server
+import qualified Database.Memcache.Internal.Socket as Socket
 import qualified Database.Memcache.Internal.TLS as TLS
 import           Database.Memcache.Types  (ServerSpec (..))
 import           Network.Socket           (Family (AF_INET), SocketOption (ReuseAddr),
@@ -630,8 +631,7 @@ elastiCacheSpecs port =
       (== M.DiscoveryError "Configuration endpoint replied: ERROR")
 
 -- | Tests against a memcached serving TLS (-Z) with a certificate the run's
--- CA issued, each with its own memcached. Batches are kept small: memcached
--- before 1.6.39 can stall a large pipelined batch over TLS.
+-- CA issued, each with its own memcached.
 tlsSpecs :: FilePath -> FilePath -> Either String Certificates -> Spec
 tlsSpecs executable authfile certificates = do
   it "runs single-key operations" $ serving False [] $ \certs port -> do
@@ -661,6 +661,42 @@ tlsSpecs executable authfile certificates = do
     M.getMany client keys `shouldReturn` [(key, (key, 0, version)) | (key, version) <- versions]
     M.deleteMany client keys
     M.getMany client keys `shouldReturn` []
+    M.quit client
+
+  -- memcached before 1.6.39 can stall a pipelined batch over TLS if a record
+  -- holds the end of a value begun in an earlier record, and then another
+  -- request. Each of these batches would have such a record if it were cut
+  -- into records regardless of its requests. The last has requests of exactly
+  -- 16 KiB, the most a record holds, and of a byte more, and two requests
+  -- that together are exactly 16 KiB.
+  forM_ [ ("200 short values", replicate 200 300)
+        , ("3 values longer than a record", replicate 3 20000)
+        , ("values of about 16 KiB and 8 KiB", concat [[16320 + i, 8120 + i, 8120 + i] | i <- [0 .. 32]]) ] $
+    \(name, sizes) -> it ("runs batches of " <> name) $ serving False [] $ \certs port -> do
+      settings <- trusting certs Nothing Nothing
+      client <- tlsClient settings "localhost" port M.NoAuth
+      let keyFor i = B.pack ("integration-tls-" <> show (length sizes) <> "-" <> show i)
+          items = [(keyFor i, B.replicate size 'v') | (i, size) <- zip [1 :: Int ..] sizes]
+          keys = map fst items
+      versions <- M.setMany client [(key, value, 0, 0) | (key, value) <- items]
+      map fst versions `shouldBe` keys
+      M.getMany client keys `shouldReturn` [(key, (value, 0, version)) | ((key, value), (_, version)) <- zip items versions]
+      M.deleteMany client keys
+      M.getMany client keys `shouldReturn` []
+      M.quit client
+
+  -- memcached, 1.6.47 too, can stall a pipelined batch over TLS if a request
+  -- line runs across records. Each of these batches nearly fills two records;
+  -- cut into records regardless of their requests, about a third would stall.
+  it "runs getMany batches that fill two records" $ serving False [] $ \certs port -> do
+    settings <- trusting certs Nothing Nothing
+    client <- tlsClient settings "localhost" port M.NoAuth
+    forM_ [100 .. 160] $ \len -> do
+      let keyFor i = B.take len (B.pack ("integration-tls-" <> show len <> "-" <> show i <> "-") <> B.replicate len 'k')
+          -- One batch: it holds up to 256 requests, plus the no-op.
+          requests = [Socket.getManyRequest (Socket.WireKey (keyFor i) False) i | i <- [0 .. 255]]
+          count = length (takeWhile (<= 2 * 16384 - B.length Socket.noOpRequest) (scanl1 (+) (map B.length requests)))
+      M.getMany client (map keyFor [0 .. count - 1]) `shouldReturn` []
     M.quit client
 
   -- A value longer than a TLS record, which holds at most 16 KiB.
