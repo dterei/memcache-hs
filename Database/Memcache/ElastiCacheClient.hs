@@ -188,6 +188,9 @@ newtype ConfigurationEndpoint
 -- like any other refresh, and the connections the client opens to the nodes
 -- it discovers are checked in the same way.
 --
+-- With the hook that 'Database.Memcache.Client.tlsServers' returns as
+-- 'optsServerSpecsToServers', the endpoint and the nodes all connect with TLS.
+--
 -- N.B. The interval is in seconds.
 newClient :: Options -> ConfigurationEndpoint -> NominalDiffTime -> IO Client
 newClient options cfgEndpoint interval = bracket acquireCfgClient releaseCfgClient resolveCluster'

@@ -224,9 +224,13 @@ data Options = Options {
         -- considered failed. @stats@ and @flush@ make their attempts for each
         -- server in turn. The time counts from the start of the attempt: it
         -- covers waiting for a free connection in the server's pool, opening
-        -- a new connection if one is needed (connecting, authenticating when
+        -- a new connection if one is needed (connecting, the TLS handshake
+        -- with 'Database.Memcache.Client.tlsServers', authenticating when
         -- there are credentials, and asking the server for its version),
-        -- sending the request and reading the reply.
+        -- sending the request and reading the reply. With @tls@ 2 or later,
+        -- when the server asks for a client certificate, as memcached does
+        -- with @ssl_verify_mode@, a TLS 1.3 handshake also waits about 30 ms,
+        -- or three round trips if longer, in case the server refuses it.
         --
         -- @getMany@, @setMany@ and @deleteMany@ make their attempts for each
         -- batch of up to 256 requests to a server, and give each reply this

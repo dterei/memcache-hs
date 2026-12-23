@@ -17,20 +17,25 @@ Connections to memcached over TLS, which it serves with @-Z@, through the
 @tls@ package. The server's certificate is always checked.
 -}
 module Database.Memcache.Internal.TLS (
+        TLSOptions, tlsCAFile, tlsServerName, tlsClientCert, defaultTLSOptions, tlsServers,
         TLSSettings, loadTLSSettings, connectTLS, packRequests
     ) where
 
 import           Database.Memcache.Errors
+import           Database.Memcache.Internal.Server (Server, ServerOptions, newServerWith)
 import           Database.Memcache.Internal.Socket (Connection, Transport (..), newConnectionWith, recvResponse,
                                                     responseStatus)
+import           Database.Memcache.Types    (ServerSpec (..))
 
 import           Control.Applicative        ((<|>))
+import           Control.Exception          (ErrorCall (..))
 import           Control.Monad              (unless, void, when)
 import           Data.Bifunctor             (first)
 import           Data.ByteString            (ByteString)
 import qualified Data.ByteString            as B
 import qualified Data.ByteString.Lazy       as BL
 import           Data.Char                  (isDigit)
+import           Data.Default
 import           Data.IORef
 import           Data.List                  (intercalate)
 import           Data.Maybe                 (fromMaybe)
@@ -49,6 +54,61 @@ import           Network.TLS.Extra.Cipher   (ciphersuite_strong)
 import           System.IO.Error            (isResourceVanishedError)
 import           System.X509                (getSystemCertificateStore)
 import           UnliftIO.Exception         (catch, throwIO, try)
+
+-- | Options for 'tlsServers'. Set them by a record update of
+-- 'defaultTLSOptions' or 'def', as in @def { tlsCAFile = Just \"ca.pem\" }@.
+data TLSOptions = TLSOptions
+    { -- | A PEM file of the CAs to trust instead of the system's.
+      tlsCAFile     :: Maybe FilePath
+      -- | The name to check each server's certificate for, and to send for
+      -- SNI unless it is an IP address, instead of the server's host.
+    , tlsServerName :: Maybe HostName
+      -- | PEM files of a certificate chain and its unencrypted key, sent when
+      -- the server asks for a client certificate, as memcached does with
+      -- @ssl_verify_mode@.
+    , tlsClientCert :: Maybe (FilePath, FilePath)
+    }
+
+-- | The default TLS options: trust the system's CAs, check each server's
+-- certificate for its host, and send no client certificate.
+defaultTLSOptions :: TLSOptions
+defaultTLSOptions = TLSOptions
+    { tlsCAFile = Nothing
+    , tlsServerName = Nothing
+    , tlsClientCert = Nothing
+    }
+
+-- | 'def' is 'defaultTLSOptions'.
+instance Default TLSOptions where
+    def = defaultTLSOptions
+
+-- | Servers that connect with TLS, for
+-- 'Database.Memcache.Client.optsServerSpecsToServers':
+--
+-- > servers <- tlsServers def { tlsCAFile = Just "ca.pem" }
+-- > mc <- newClient specs def { optsServerSpecsToServers = servers }
+--
+-- This reads the files once, and throws an 'IOError' if one can't be read,
+-- has no certificates or no key, or if there is no CA file and the system
+-- has no CAs.
+--
+-- Each new connection then runs the TLS handshake, offering TLS 1.3 and 1.2,
+-- before it authenticates and checks the server's version. It fails with
+-- v'ClientError' 'InvalidAuthentication' unless the server's certificate
+-- chains to a trusted CA and is for the name checked; nothing turns these
+-- checks off. A refused client certificate fails so too, unless, with tls
+-- 2.4.4 to 2.6.4, the refusal comes after the handshake. Other TLS failures
+-- throw an t'Control.Exception.IOException', as network failures do.
+--
+-- memcached never serves TLS on a Unix socket, so for a server whose host
+-- begins with @/@, the function this returns throws an @ErrorCall@ before
+-- making any server, and 'Database.Memcache.Client.newClient' throws at once.
+tlsServers :: TLSOptions -> IO (ServerOptions -> [ServerSpec] -> IO [Server])
+tlsServers options = do
+    settings <- loadTLSSettings (tlsCAFile options) (tlsServerName options) (tlsClientCert options)
+    return $ \serverOptions specs -> case [path | ServerSpec{ssHost = path@('/' : _)} <- specs] of
+        path : _ -> throwIO $ ErrorCall $ "tlsServers: memcached doesn't serve TLS on the Unix socket " <> path
+        [] -> mapM (\spec -> newServerWith (connectTLS settings (ssHost spec)) serverOptions spec) specs
 
 -- | What TLS connections check the server's certificate against, and the
 -- certificate they send when the server asks for one. 'loadTLSSettings'
