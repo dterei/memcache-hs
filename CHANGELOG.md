@@ -1,3 +1,30 @@
+# 0.6.1.0 - December 23rd, 2026
+
+Adds TLS (#130). Clients made without `tlsServers` work as before.
+
+## New
+
+- `Database.Memcache.Client` exports `tlsServers`, which makes an
+  `optsServerSpecsToServers` hook whose servers connect with TLS 1.3 or 1.2,
+  and the `TLSOptions` it takes: the CAs to trust instead of the system's, a
+  name to check certificates for instead of each server's host, and a client
+  certificate. A server's certificate must chain to a trusted CA and be for
+  the name checked, or connecting to the server throws
+  `ClientError InvalidAuthentication`, which isn't retried and doesn't mark
+  the server as failed. With the hook, ElastiCache's `newClient` connects to
+  the endpoint and the nodes with TLS too. The README's TLS section has the
+  details (#139).
+
+## Dependencies
+
+- New, for TLS: `tls >=1.8.0`, `crypton-x509 >=1.7.6`,
+  `crypton-x509-store >=1.6.9`, `crypton-x509-system >=1.6.7` and
+  `crypton-x509-validation >=1.6.12`. `tls` 2.1.7 and later need zlib's C
+  library and headers to build (`zlib1g-dev` on Debian and Ubuntu), or the
+  `zlib` package's `bundled-c-zlib` flag. CI no longer builds with Stack on
+  Stackage LTS 20.26, which has no crypton packages; cabal CI still tests
+  GHC 9.2 (#136).
+
 # 0.6.0.0 - December 1st, 2026
 
 Breaking API changes, most of them from #117, so code written for 0.5 needs
