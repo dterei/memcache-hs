@@ -49,7 +49,7 @@ jobs:
         with:
           persist-credentials: false
       - id: setup
-        uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         with:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
@@ -104,7 +104,7 @@ jobs:
         with:
           persist-credentials: false
       - id: setup
-        uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         with:
           ghc-version: "9.2"
           cabal-version: latest
@@ -146,7 +146,7 @@ jobs:
         with:
           persist-credentials: false
       - id: setup
-        uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2.12.1
+        uses: haskell-actions/setup@32491538473d282b03c60123adbd44def9677079 # v2.13.0
         with:
           # Keep in step with the newest GHC in the build matrix.
           ghc-version: "9.14"
