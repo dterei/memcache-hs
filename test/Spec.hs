@@ -14,6 +14,7 @@ import qualified Database.Memcache.Internal.Cluster as Cluster
 import           Database.Memcache.Internal.Lookup  (addressesOf, newLookup)
 import qualified Database.Memcache.Internal.Server  as Server
 import           Database.Memcache.Internal.Socket
+import qualified Database.Memcache.Internal.TLS     as TLS
 import           Database.Memcache.Types   (ServerSpec (..), parseServerSpec, validateCredentials)
 import           Test.Hspec
 import           Test.Hspec.QuickCheck     (modifyMaxSuccess, prop)
@@ -3429,6 +3430,28 @@ main = hspec $ do
         client <- Client.newClient [spec] oneAttempt
         Client.get client "key" `shouldReturn` Just ("foo", 2, 7)
 
+  describe "TLS" $ do
+    -- The listener never takes the connection, so the handshake's reply
+    -- never comes. The handshake runs with exceptions masked, as connecting
+    -- does, and the attempt's timeout must still end it, as a server
+    -- failure. If it didn't, closing the listener after 5 s resets the
+    -- connection, which fails the test rather than hanging it.
+    it "times out a handshake that gets no reply, and marks the server dead" $ withSystemCAs $ \settings ->
+      bracket (N.socket N.AF_INET N.Stream N.defaultProtocol) N.close $ \listener -> do
+        N.bind listener (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+        N.listen listener 1
+        port <- N.socketPort listener
+        let servers opts = mapM (\spec -> Server.newServerWith (TLS.connectTLS settings (ssHost spec)) opts spec)
+        client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
+          oneAttempt { Client.optsTimeout = 0.3, Client.optsServerSpecsToServers = servers }
+        [s] <- toList <$> Cluster.getServers client
+        bracket (forkIO (threadDelay 5000000 >> N.close listener)) killThread $ \_ -> do
+          start <- getMonotonicTime
+          Client.get client "key" `shouldThrow` (== ClientError Timeout)
+          end <- getMonotonicTime
+          (end - start) `shouldSatisfy` (< 2)
+        readIORef (Server.failed s) >>= (`shouldNotBe` 0)
+
   describe "ElastiCache discovery" $ do
     it "rejects an endpoint that is not a configuration endpoint" $
       isLeft (EC.parseConfigurationEndpoint "memcached://cache.example:11211") `shouldBe` True
@@ -5009,6 +5032,12 @@ withOpenFiles n test = do
         >>= \socket -> atomicModifyIORef' opened (\sockets -> (socket : sockets, ()))
   enough <- isRight <$> tryIO (replicateM_ n open) `finally` (readIORef opened >>= mapM_ N.close)
   if enough then test else pendingWith $ "cannot have " ++ show n ++ " files open at once"
+
+-- | Run a test with TLS settings that trust the system's CAs, or mark it
+-- pending where there are none, as loading them then fails.
+withSystemCAs :: (TLS.TLSSettings -> Expectation) -> Expectation
+withSystemCAs test =
+  tryIO (TLS.loadTLSSettings Nothing Nothing Nothing) >>= either (pendingWith . displayException) test
 
 -- | The given address with its port replaced.
 atPort :: N.PortNumber -> N.SockAddr -> N.SockAddr

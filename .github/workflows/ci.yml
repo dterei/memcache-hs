@@ -57,11 +57,14 @@ jobs:
       # an image with gold. Ubuntu 26.04's binutils no longer includes gold.
       # With gold installed, the GHCs stack installs (and caches) are set up to
       # use it too, so if this stops installing gold, change cache-prefix below.
-      - name: Install memcached and the gold linker
+      #
+      # tls 2.1.7 and later need zlib's headers, which pkg-config finds, and
+      # the TLS tests make their certificates with openssl.
+      - name: Install memcached, the gold linker, openssl and zlib
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft-prod.*
           sudo apt-get update
-          sudo apt-get install -y memcached binutils-gold
+          sudo apt-get install -y memcached binutils-gold openssl pkg-config zlib1g-dev
       # The dependency cache holds the GHC that stack installed, which records
       # the linker it found at install time, so keep caches per OS release.
       - id: os

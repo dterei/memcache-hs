@@ -25,7 +25,7 @@ import           Data.IORef
 import           Data.Ord                       (comparing)
 import           Data.Pool                      (Pool)
 import           Data.Time.Clock.POSIX          (POSIXTime)
-import           Network.Socket                 (HostName, ServiceName)
+import           Network.Socket                 (HostName, ServiceName, Socket)
 
 -- | Memcached server connection.
 data Server = Server {
@@ -56,7 +56,10 @@ data Server = Server {
         slotTaken :: Maybe (IORef Bool),
         -- | The server's host lookup, while one runs. New connections wait
         -- for it rather than start another.
-        hostLookup :: Lookup
+        hostLookup :: Lookup,
+        -- | Makes each new connection from its connected socket: plainly,
+        -- or with a TLS handshake.
+        fromSocket :: Socket -> IO Connection
     }
 
 -- | A place in a server's pool for one connection, which @withSocket@ opens
