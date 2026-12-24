@@ -24,7 +24,7 @@ module Database.Memcache.Internal.Socket (
         WireKey(..), crlf,
 
         -- * Operations
-        newConnection, newConnectionWith, closeConnection, checkIdle,
+        newConnection, newConnectionWith, bufferedRecv, closeConnection, checkIdle,
         sendRaw, sendRequests,
         recvExact, recvLine, recvRawUntil, recvResponse,
 
@@ -50,12 +50,16 @@ import           Data.ByteString.Builder   (Builder, byteString, intDec, word32D
 import           Data.ByteString.Builder.Extra (byteStringCopy, smallChunkSize, toLazyByteStringWith,
                                                 untrimmedStrategy)
 import qualified Data.ByteString.Char8     as C
+import qualified Data.ByteString.Internal  as BI
 import qualified Data.ByteString.Lazy      as BL
 import           Data.Char                 (toLower)
 import           Data.IORef
 import           Data.List                 (find, isInfixOf)
 import           Data.Maybe                (fromMaybe)
-import           Data.Word                 (Word64)
+import           Data.Word                 (Word64, Word8)
+import           Foreign.ForeignPtr        (withForeignPtr)
+import           Foreign.Ptr               (Ptr, castPtr)
+import           GHC.ForeignPtr            (mallocPlainForeignPtrBytes)
 import qualified Network.Socket            as N
 import qualified Network.Socket.ByteString as N
 import           UnliftIO.Exception        (throwIO)
@@ -64,7 +68,6 @@ import           Data.Bits                 ((.|.))
 import           Foreign.C.Error           (eAGAIN, eINTR, eWOULDBLOCK, errnoToIOError, getErrno)
 import           Foreign.C.Types           (CChar, CInt (..), CSize (..))
 import           Foreign.Marshal.Alloc     (allocaBytes)
-import           Foreign.Ptr               (Ptr)
 import           System.Posix.Types        (CSsize (..))
 #endif
 
@@ -105,11 +108,27 @@ data Response = Response
 -- check the server's version before sending it 'storeRequest',
 -- 'setManyRequest' or 'modifyRequest'.
 newConnection :: N.Socket -> IO Connection
-newConnection s = newConnectionWith s Transport
-  { transportSend = N.sendAll s . B.concat
-  , transportRecv = N.recv s
-  , transportClose = N.close s
-  }
+newConnection s = do
+  recv <- bufferedRecv (N.recvBuf s)
+  newConnectionWith s Transport
+    { transportSend = N.sendAll s . B.concat
+    , transportRecv = recv
+    , transportClose = N.close s
+    }
+
+-- | A transport's receive, from a function that receives at most the given
+-- number of bytes into a buffer and returns how many it received, 0 once the
+-- peer has closed the connection. A receive of at most 4 KiB goes into a
+-- buffer kept for every call, and is copied out; a larger one, into a buffer
+-- of its own.
+bufferedRecv :: (Ptr Word8 -> Int -> IO Int) -> IO (Int -> IO ByteString)
+bufferedRecv recvInto = do
+  scratch <- mallocPlainForeignPtrBytes minRecvSize
+  return $ \n -> if n > minRecvSize
+    then BI.createAndTrim n (`recvInto` n)
+    else withForeignPtr scratch $ \p -> do
+      got <- recvInto p n
+      B.packCStringLen (castPtr p, got)
 
 -- | Like 'newConnection', but sending and receiving through the given
 -- transport, which runs over the socket and closes it. 'checkIdle' still
@@ -354,12 +373,16 @@ maxRawLength = 1024 * 1024
 
 readChunk :: Int -> Connection -> IO ()
 readChunk n (Connection _ transport ref) = do
-  chunk <- transportRecv transport (max 4096 (min maxRecvSize n))
+  chunk <- transportRecv transport (max minRecvSize (min maxRecvSize n))
   if B.null chunk then throwIO eofError else modifyIORef' ref (<> chunk)
 
--- | Largest single receive. 'N.recv' allocates a buffer of the full requested
--- size on every call, so asking for the whole remainder of a large value
--- turns reading it into quadratic allocation.
+-- | Smallest single receive.
+minRecvSize :: Int
+minRecvSize = 4096
+
+-- | Largest single receive. A receive of more than 'minRecvSize' allocates a
+-- buffer of the full requested size, so asking for the whole remainder of a
+-- large value turns reading it into quadratic allocation.
 maxRecvSize :: Int
 maxRecvSize = 64 * 1024
 
