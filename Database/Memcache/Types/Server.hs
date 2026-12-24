@@ -47,6 +47,8 @@ data Server = Server {
         failed :: IORef POSIXTime,
         -- | Bumped by @closeAll@. A connection opened in an earlier generation
         -- is closed instead of being used again or returned to the pool.
+        -- @keyedBatchOp@ takes servers sharing it for copies of one server,
+        -- so a copy must keep its host and port.
         generation :: IORef Int,
         -- | Set to 'True' by @withSocket@ as soon as it holds a slot. Cluster
         -- operations give each attempt a copy of the server with a new one,
