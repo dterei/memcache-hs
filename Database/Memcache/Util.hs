@@ -32,6 +32,7 @@ note e = maybe (Left e) Right
 -- least one digit and nothing else, not even a sign or a space. A number too
 -- large for the type is rejected rather than wrapped around.
 readDecimal :: (Integral a, Bounded a) => ByteString -> Maybe a
+{-# INLINABLE readDecimal #-}
 readDecimal input
   | B.null input = Nothing
   | otherwise = go 0 input
