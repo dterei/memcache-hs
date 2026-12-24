@@ -585,6 +585,11 @@ main = hspec $ do
       withClient [MR "VA 1 f0 c1 ka b O0\r\n5\r\n", MR "VA 1 f0 c2 kZm9v b O1\r\nz\r\n", MR "MN\r\n"] $ \client ->
         Client.getMany client ["a b", "foo"] `shouldReturn` [("a b", ("5", 0, 1)), ("foo", ("z", 0, 2))]
 
+    -- memcached writes no leading zeros, but an opaque is read by its value.
+    it "matches an opaque written with leading zeros" $
+      withClient [Noop, MR "VA 1 f0 c1 O01\r\na\r\n", MR "MN\r\n"] $ \client ->
+        Client.getMany client ["one", "two"] `shouldReturn` [("two", ("a", 0, 1))]
+
     -- Echoed raw, as it is once an increment has created it, the key's
     -- newline would end the reply line, so the request asks for no echo.
     it "gets a key containing a newline and a space" $
@@ -612,6 +617,28 @@ main = hspec $ do
     -- keys go to one server.
     it "sends each server its own keys when their sids are equal" $
       withSameSidClient [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $
+        \a b client -> do
+          result <- tryIO (Client.getMany client ["a1", "b1"])
+          mockRequests a `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+          mockRequests b `shouldReturn` ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"]
+          result `shouldBe` Right [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
+    -- A router can return a Server value made apart from the cluster's, but
+    -- equal to it, so for the same host and port.
+    it "sends the keys of equal servers in one batch" $
+      withMockMemcached supportedVersion
+        [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \server -> do
+          other <- Server.newServerDefault Server.defaultServerOptions (mockServerSpec server)
+          let route cluster key
+                | key == "k2" = return (Just other)
+                | otherwise = find (== other) <$> Cluster.getServers cluster
+          client <- Client.newClient [mockServerSpec server] Client.def { Client.optsGetServerForKey = route }
+          Client.getMany client ["k1", "k2"] `shouldReturn` [("k1", ("x", 0, 1)), ("k2", ("y", 0, 2))]
+          mockRequests server `shouldReturn`
+            ["version\r\n", "mg k1 v f c q O0\r\n", "mg k2 v f c q O1\r\n", "mn\r\n"]
+
+    it "sends each server its own keys when they share a failed IORef" $
+      withSharedFailedClient [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $
         \a b client -> do
           result <- tryIO (Client.getMany client ["a1", "b1"])
           mockRequests a `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
@@ -672,6 +699,10 @@ main = hspec $ do
       , ("an opaque out of order", "VA 1 f0 c2 O1\r\nb\r\nVA 1 f0 c1 O0\r\na\r\n")
       , ("a repeated opaque", "VA 1 f0 c1 O0\r\na\r\nVA 1 f0 c1 O0\r\na\r\n")
       , ("the opaque of the request a bare EN was counted for", "EN\r\nVA 1 f0 c1 O0\r\na\r\n")
+      , ("an opaque that isn't a number", "VA 1 f0 c1 Ox\r\na\r\n")
+      , ("an empty opaque", "VA 1 f0 c1 O\r\na\r\n")
+      , ("an opaque too large for an Int", "VA 1 f0 c1 O18446744073709551616\r\na\r\n")
+      , ("a miss whose opaque isn't a number", "EN Ox\r\n")
       ] $ \(problem, replies) ->
       it ("rejects a reply with " <> problem) $
         withServerAndClientOpts oneAttempt [Noop, Noop, MR (replies <> "MN\r\n")] $ \_ client ->
@@ -4896,6 +4927,24 @@ withSameSidClient as bs action =
           in find ((== port) . Server.serverPort) <$> Cluster.getServers cluster
     client <- Client.newClient [mockServerSpec a, mockServerSpec b]
       Client.def { Client.optsServerSpecsToServers = sameSid, Client.optsGetServerForKey = route }
+    action a b client
+
+-- | Like 'withSameSidClient', but the servers keep their sids and share one
+-- 'Server.failed' IORef, as a custom @optsServerSpecsToServers@ can make them.
+withSharedFailedClient
+  :: [MockResponse] -> [MockResponse]
+  -> (MockServer -> MockServer -> Client.Client -> IO a) -> IO a
+withSharedFailedClient as bs action =
+  withMockMemcached supportedVersion as $ \a ->
+  withMockMemcached supportedVersion bs $ \b -> do
+    let sharedFailed opts specs = do
+          shared <- newIORef 0
+          map (\s -> s { Server.failed = shared }) <$> mapM (Server.newServerDefault opts) specs
+        route cluster key =
+          let port = show (mockPort (if "a" `B.isPrefixOf` key then a else b))
+          in find ((== port) . Server.serverPort) <$> Cluster.getServers cluster
+    client <- Client.newClient [mockServerSpec a, mockServerSpec b]
+      Client.def { Client.optsServerSpecsToServers = sharedFailed, Client.optsGetServerForKey = route }
     action a b client
 
 -- | Run an action with a client, made with the given options, whose only
