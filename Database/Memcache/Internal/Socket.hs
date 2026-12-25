@@ -171,9 +171,9 @@ peekSocket s = N.withFdSocket s $ \fd -> allocaBytes 1 $ \buffer -> peekInto fd 
 foreign import ccall unsafe "recv"
   c_recv :: CInt -> Ptr CChar -> CSize -> CInt -> IO CSsize
 
-foreign import capi "sys/socket.h value MSG_PEEK" msgPeek :: CInt
+foreign import capi unsafe "sys/socket.h value MSG_PEEK" msgPeek :: CInt
 
-foreign import capi "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
+foreign import capi unsafe "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
 #endif
 
 -- | Send a request on the connection.
