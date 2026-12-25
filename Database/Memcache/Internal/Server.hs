@@ -206,11 +206,12 @@ closeAll srv = uninterruptibleMask_ $ do
     atomicModifyIORef' (generation srv) (\g -> (g + 1, ()))
     P.destroyAllResources (pool srv)
 
--- | Read the generation. The read is atomic for simplicity; what makes the
--- checks in 'withSocket' sound is that it and 'closeAll' both go through the
--- pool's per-stripe lock, which orders the bump against a returned connection.
+-- | Read the generation. A plain read is enough: 'withSocket' and 'closeAll'
+-- both update the pool atomically, which orders the bump against a returned
+-- connection. An atomic one would store a thunk in the 'IORef', and a thread
+-- paused while evaluating it would hold up the server's other requests.
 currentGeneration :: Server -> IO Int
-currentGeneration svr = atomicModifyIORef' (generation svr) (\g -> (g, g))
+currentGeneration svr = readIORef (generation svr)
 
 -- Slots start empty: 'withSocket' opens a connection in a slot once it holds
 -- the slot, so that connecting isn't part of waiting for one.
