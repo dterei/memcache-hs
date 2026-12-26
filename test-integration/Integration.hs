@@ -3,9 +3,10 @@
 module Main where
 
 import           Control.Applicative      ((<|>))
-import           Control.Concurrent       (threadDelay)
+import           Control.Concurrent       (newEmptyMVar, putMVar, takeMVar, threadDelay)
 import           Control.Exception        (bracket, displayException, finally, onException)
-import           Control.Monad            (filterM, forM, forM_, forever, unless, void, when, (>=>))
+import           Control.Monad            (filterM, forM, forM_, forever, replicateM, replicateM_, unless, void,
+                                           when, (>=>))
 import           Data.Bits                (xor)
 import qualified Data.ByteString          as BS
 import qualified Data.ByteString.Char8    as B
@@ -367,6 +368,18 @@ clusterSpecs ports = beforeAll newClusterClient $ do
     M.deleteMany client keys
     M.getMany client keys `shouldReturn` []
 
+  -- The threads wait for each other's connections.
+  it "runs batches from many threads over one connection to each server" $ \_ -> do
+    client <- M.newClient [ServerSpec "127.0.0.1" (show port) M.NoAuth | port <- ports]
+      M.def { M.optsServerOptions = M.def { M.soNumResources = 1 }, M.optsTimeout = 10, M.optsServerRetries = 0 }
+    Async.forConcurrently_ [1 .. 8 :: Int] $ \thread -> replicateM_ 10 $ do
+      let mine = [(key <> B.pack ('-' : show thread), key) | key <- keys]
+      versions <- M.setMany client [(key, value, 0, 0) | (key, value) <- mine]
+      M.getMany client (map fst mine) `shouldReturn`
+        [(key, (value, 0, version)) | ((key, value), (_, version)) <- zip mine versions]
+      M.deleteMany client (map fst mine)
+    M.quit client
+
   it "reads stats from every server" $ \client -> do
     stats <- M.stats client Nothing
     length stats `shouldBe` length ports
@@ -666,6 +679,19 @@ tlsSpecs executable plainPort authPort authfile certificates = do
     M.getMany client keys `shouldReturn` []
     M.quit client
 
+  -- The second time, each server has a connection open, and the batches go to
+  -- both at once.
+  it "runs batches on two servers" $ serving False [] $ \certs port -> serving False [] $ \_ other -> do
+    servers <- trusting certs Nothing Nothing
+    client <- M.newClient [ServerSpec "localhost" (show p) M.NoAuth | p <- [port, other]]
+      M.def { M.optsServerSpecsToServers = servers }
+    let items = [(B.pack ("integration-tls-two-" <> show i), B.replicate (i * 100) 'v') | i <- [1 .. 300 :: Int]]
+    replicateM_ 2 $ do
+      versions <- M.setMany client [(key, value, 0, 0) | (key, value) <- items]
+      M.getMany client (map fst items) `shouldReturn`
+        [(key, (value, 0, version)) | ((key, value), (_, version)) <- zip items versions]
+    M.quit client
+
   -- memcached before 1.6.39 can stall a pipelined batch over TLS if a record
   -- holds the end of a value begun in an earlier record, and then another
   -- request. Each of these batches would have such a record if it were cut
@@ -874,6 +900,46 @@ tlsSpecs executable plainPort authPort authfile certificates = do
       _ <- M.set client "integration-tls-corrupt" "value" 0 0
       corruptNext
       M.get client "integration-tls-corrupt" `shouldThrow` ((== "TLS") . ioeGetLocation)
+
+  -- The proxy holds back the last byte of each reply, which takes one record,
+  -- and then sends it, or closes the connection.
+  it "doesn't wait for the rest of a record" $ serving False [] $ \certs port -> do
+    holding <- newIORef False
+    held <- newEmptyMVar
+    finish <- newEmptyMVar
+    let relay send from = do
+          bytes <- NB.recv from 65536
+          goOn <- if BS.null bytes then return False else send bytes
+          when goOn $ relay send from
+        toServer server bytes = True <$ NB.sendAll server bytes
+        toClient client bytes = do
+          hold <- readIORef holding
+          let (start, end) = BS.splitAt (BS.length bytes - 1) bytes
+          NB.sendAll client start
+          goOn <- if hold then putMVar held () >> takeMVar finish else return True
+          goOn <$ when goOn (NB.sendAll client end)
+    withProxy port (\client server -> Async.race_ (relay (toServer server) client) (relay (toClient client) server)) $
+      \proxyPort -> do
+        servers <- trusting certs Nothing Nothing
+        [server] <- servers M.def [ServerSpec "localhost" (show proxyPort) M.NoAuth]
+        Server.withSocket server $ \connection -> do
+          writeIORef holding True
+          let receive = Socket.recvMore connection Nothing
+              receiveStart = do
+                Socket.sendRaw connection Socket.versionRequest
+                takeMVar held
+                -- The record's header, and then the rest but for the last byte.
+                Just [header, rest] <- timeout 5000000 (replicateM 2 receive)
+                (header, rest) `shouldSatisfy` (\(h, r) -> h == 5 && r > 0)
+                Socket.isReadable connection `shouldReturn` False
+          receiveStart
+          putMVar finish True
+          receive `shouldReturn` 1
+          reply <- Socket.takeResponse connection Nothing
+          either (const "") Socket.responseCode reply `shouldBe` "VERSION"
+          receiveStart
+          putMVar finish False
+          receive `shouldThrow` ((== "TLS") . ioeGetLocation)
  where
   serving = servingWith serverCert
   -- Run a test against a memcached serving TLS with the run's certificate
@@ -1151,13 +1217,9 @@ certificateRefused reason =
 -- connection, in the first record from the server after the client's first
 -- encrypted one: under TLS 1.3, the first after the handshake.
 withCorruptingProxy :: Bool -> Int -> (Int -> IO () -> IO a) -> IO a
-withCorruptingProxy afterHandshake target action =
-  bracket (socket AF_INET Stream defaultProtocol) close $ \listener -> do
-    bind listener (N.SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
-    N.listen listener 1
-    port <- fromIntegral <$> socketPort listener
+withCorruptingProxy afterHandshake target action = do
     corrupt <- newIORef False
-    let serve = forever $ bracket (fst <$> N.accept listener) close $ \client -> do
+    let relay client server = do
           -- Nothing until the client's first encrypted record, which, before
           -- it goes on and so before any reply, sets it to flip the next
           -- record from the server.
@@ -1170,9 +1232,7 @@ withCorruptingProxy afterHandshake target action =
                 next <- atomicModifyIORef' corrupt (False,)
                 afterFlight <- atomicModifyIORef' armed (\state -> (False <$ state, state == Just True))
                 return (next || afterFlight)
-          tryIO $ bracket (socket AF_INET Stream defaultProtocol) close $ \server -> do
-            N.connect server (N.SockAddrInet (fromIntegral target) (tupleToHostAddress (127, 0, 0, 1)))
-            Async.race_ (records fromClient client server) (records fromServer server client)
+          Async.race_ (records fromClient client server) (records fromServer server client)
         -- A record is a 5-byte header, ending with its length, and then that
         -- many bytes. Whether to flip a bit in it depends on its header.
         records flipIf from to = do
@@ -1189,7 +1249,22 @@ withCorruptingProxy afterHandshake target action =
           | otherwise = do
               bytes <- NB.recv sock n
               if BS.null bytes then return bytes else (bytes <>) <$> recvExactly sock (n - BS.length bytes)
-    Async.withAsync serve $ \_ -> action port (writeIORef corrupt True)
+    withProxy target relay $ \port -> action port (writeIORef corrupt True)
+
+-- | Run an action with the port of a proxy on 127.0.0.1 to the given port,
+-- which relays one connection at a time with the given function, from the
+-- client's socket and the server's.
+withProxy :: Int -> (N.Socket -> N.Socket -> IO ()) -> (Int -> IO a) -> IO a
+withProxy target relay action =
+  bracket (socket AF_INET Stream defaultProtocol) close $ \listener -> do
+    bind listener (N.SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+    N.listen listener 1
+    port <- fromIntegral <$> socketPort listener
+    let serve = forever $ bracket (fst <$> N.accept listener) close $ \client ->
+          tryIO $ bracket (socket AF_INET Stream defaultProtocol) close $ \server -> do
+            N.connect server (N.SockAddrInet (fromIntegral target) (tupleToHostAddress (127, 0, 0, 1)))
+            relay client server
+    Async.withAsync serve $ \_ -> action port
 
 -- | Run an action with the path of a Unix socket in the temporary directory,
 -- at which nothing exists yet, and remove whatever is there afterwards, such

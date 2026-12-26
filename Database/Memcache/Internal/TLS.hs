@@ -178,7 +178,9 @@ connectTLS (TLSSettings store serverName credential) host sock = do
     refused <- newIORef []
     awaiting <- newIORef False
     received <- newIORef Nothing
-    context <- TLS.contextNew (watching received awaiting (TLS.getBackend sock)) (params refused awaiting)
+    gathered <- newIORef B.empty
+    context <- TLS.contextNew (watching received awaiting (resuming gathered (TLS.getBackend sock)))
+        (params refused awaiting)
     let -- The server refuses the client certificate with an alert, which is
         -- taken for that while it can come: from the server's request for a
         -- certificate until the handshake is done under TLS 1.2, and until
@@ -211,6 +213,9 @@ connectTLS (TLSSettings store serverName credential) host sock = do
             bytes <- TLS.recvData context `catch` failed
             unless (B.null bytes) $ writeIORef awaiting False
             return bytes
+        -- tls reads one record at a time, and gives all of it.
+        , transportPending = return False
+        , transportGather = gatherRecord sock gathered
         , transportClose = TLS.contextClose context
         }
   where
@@ -270,6 +275,31 @@ watching received awaiting backend = backend
     -- (heartbeat).
     startsRecord = maybe False (\(byte, _) -> byte >= 20 && byte <= 24) . B.uncons
 
+-- | The backend, receiving first the bytes that @gatherRecord@ has received.
+resuming :: IORef ByteString -> TLS.Backend -> TLS.Backend
+resuming gathered backend = backend
+    { TLS.backendRecv = \n -> do
+        (bytes, rest) <- B.splitAt n <$> readIORef gathered
+        writeIORef gathered rest
+        if B.length bytes == n then return bytes else (bytes <>) <$> TLS.backendRecv backend (n - B.length bytes)
+    }
+
+-- | Receive once from the socket, no further than the end of a record's header,
+-- or of the record. Gives how many bytes came, and whether all of the record
+-- has. That is 'True' too at the end of the stream, for tls to find.
+gatherRecord :: Socket -> IORef ByteString -> IO (Int, Bool)
+gatherRecord sock gathered = do
+    before <- readIORef gathered
+    bytes <- N.recv sock (size before - B.length before)
+    let record = before <> bytes
+    writeIORef gathered record
+    return (B.length bytes, B.null bytes || B.length record == size record)
+  where
+    -- The header is 5 bytes, and ends with the length of the rest.
+    size record
+        | B.length record < 5 = 5
+        | otherwise = 5 + 256 * fromIntegral (B.index record 3) + fromIntegral (B.index record 4)
+
 -- | Whether tls failed on the server's fatal alert that it refuses a client
 -- certificate, or requires one: under TLS 1.3, after the handshake, and under
 -- TLS 1.2, in place of the handshake message tls expected. Only tls's
@@ -303,6 +333,8 @@ plaintextReply sock received = unless (B.null received || not (any (received `B.
         , transportRecv = \n -> do
             held <- atomicModifyIORef' unread (B.empty,)
             if B.null held then N.recv sock n else return held
+        , transportPending = not . B.null <$> readIORef unread
+        , transportGather = return (0, True)
         , transportClose = return ()
         }
     response <- recvResponse reply

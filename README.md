@@ -388,6 +388,29 @@ memcached servers.
 - `Loader` -- A tool to load random data of a certain size into a memcached
   server. Useful for priming a server for testing.
 
+## Benchmarks
+
+`memcache-bench` times the client with tasty-bench, and `memcache-load` puts it
+under load from many threads:
+
+```sh
+cabal bench memcache-bench
+cabal bench memcache-load --benchmark-options '--threads 16 --duration 10'
+```
+
+The `micro` and `overhead` groups measure CPU time: the protocol's pure parts,
+and the client's own work against servers emulated in memory. The `client` and
+`tls` groups measure wall-clock time against memcached servers they start, so
+they, like `memcache-load`, need memcached on your `PATH` (`tls` also needs
+`openssl`, and memcached built with TLS). Compare changes with the CPU-time
+groups, on a quiet machine, at the default single capability:
+
+```sh
+cabal bench memcache-bench --benchmark-options '-p /micro/||/overhead/ --csv before.csv'
+# change something
+cabal bench memcache-bench --benchmark-options '-p /micro/||/overhead/ --baseline before.csv --fail-if-slower 5'
+```
+
 ## Architecture Notes
 
 We're relying on `Data.Pool` for thread safety right now. Each server has its
@@ -395,7 +418,14 @@ own pool, and grabbing a connection from it (`Internal.Server.withSocket`)
 blocks other requests using that connection until the operation completes.
 `getMany`, `setMany` and `deleteMany` are the exception: they pipeline Meta
 Text requests to each server in batches of up to 256, each batch over one
-pooled connection.
+pooled connection. A call for keys on several servers sends a batch to each that
+has a connection open and free, up to 512 KiB at a time, before it waits for any
+replies, so that the servers work at the same time (except on Windows). The
+other servers get their batches afterwards, as the call never waits for a
+connection, or opens one, while it holds another. If a request waits for one of
+the call's connections, that server's replies are read first, to give the
+connection back.
+
 Each reply in a batch has its own `optsTimeout`, as the single requests
 the batch stands for would: the first reply's also covers waiting for a
 connection and sending the batch, and each later reply's starts once the reply
@@ -403,13 +433,16 @@ before it has been read. So a server that sends each reply just in time can
 hold a batch of n requests for about n + 1 timeouts per attempt. Meanwhile the
 batch keeps its connection, so once every connection in the pool (see below)
 is in use, other requests to that server wait for one, and those that run out
-of time waiting throw `Timeout` without marking the server down.
+of time waiting throw `Timeout` without marking the server down. Servers that
+work at the same time share one timeout (see `optsTimeout`).
 
 By default each server's pool holds up to four connections
 (`soNumResources = 4`), so up to four operations against the same server run
 at once, and others wait for a free connection. Raising `soNumResources` in
 the `ServerOptions` set through `optsServerOptions` allows more concurrent
-operations without requiring a separate pool implementation.
+operations without requiring a separate pool implementation. That helps most
+when many `getMany`, `setMany` or `deleteMany` calls run at once, as each holds
+connections to several servers.
 
 Either way, a pool is fine for now.
 

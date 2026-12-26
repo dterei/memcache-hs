@@ -24,9 +24,11 @@ module Database.Memcache.Internal.Socket (
         WireKey(..), crlf,
 
         -- * Operations
-        newConnection, newConnectionWith, closeConnection, checkIdle,
+        newConnection, newConnectionWith, bufferedRecv, closeConnection, checkIdle,
+        isReadable, waitReadable,
         sendRaw, sendRequests,
-        recvExact, recvLine, recvRawUntil, recvResponse,
+        recvLine, recvRawUntil, recvResponse,
+        Partial, responseLength, recvMore, takeResponse,
 
         -- * Response readers
         responseStatus, responseCas, responseFlags, responseNumber,
@@ -42,7 +44,7 @@ import           Database.Memcache.Errors
 import           Database.Memcache.Types
 import           Database.Memcache.Util    (maxValueLength, readDecimal)
 
-import           Control.Monad             (unless)
+import           Control.Concurrent        (threadWaitReadSTM)
 import           Data.ByteString           (ByteString)
 import qualified Data.ByteString           as B
 import qualified Data.ByteString.Base64    as Base64
@@ -50,21 +52,27 @@ import           Data.ByteString.Builder   (Builder, byteString, intDec, word32D
 import           Data.ByteString.Builder.Extra (byteStringCopy, smallChunkSize, toLazyByteStringWith,
                                                 untrimmedStrategy)
 import qualified Data.ByteString.Char8     as C
+import qualified Data.ByteString.Internal  as BI
 import qualified Data.ByteString.Lazy      as BL
 import           Data.Char                 (toLower)
 import           Data.IORef
 import           Data.List                 (find, isInfixOf)
-import           Data.Maybe                (fromMaybe)
-import           Data.Word                 (Word64)
+import           Data.Maybe                (fromMaybe, listToMaybe)
+import           Data.Word                 (Word64, Word8)
+import           Foreign.ForeignPtr        (withForeignPtr)
+import           Foreign.Ptr               (Ptr, castPtr)
+import           GHC.Conc                  (STM, atomically, orElse)
+import           GHC.ForeignPtr            (mallocPlainForeignPtrBytes)
 import qualified Network.Socket            as N
 import qualified Network.Socket.ByteString as N
-import           UnliftIO.Exception        (throwIO)
+import           UnliftIO.Exception        (bracket, throwIO)
 #if !defined(mingw32_HOST_OS)
 import           Data.Bits                 ((.|.))
-import           Foreign.C.Error           (eAGAIN, eINTR, eWOULDBLOCK, errnoToIOError, getErrno)
-import           Foreign.C.Types           (CChar, CInt (..), CSize (..))
+import           Foreign.C.Error           (eAGAIN, eINTR, eWOULDBLOCK, errnoToIOError, getErrno,
+                                            throwErrnoIfMinus1Retry)
+import           Foreign.C.Types           (CChar, CInt (..), CShort (..), CSize (..), CULong (..))
 import           Foreign.Marshal.Alloc     (allocaBytes)
-import           Foreign.Ptr               (Ptr)
+import           Foreign.Storable          (pokeByteOff)
 import           System.Posix.Types        (CSsize (..))
 #endif
 
@@ -80,6 +88,13 @@ data Transport = Transport
   -- | Receive at most the given number of bytes, if the transport can limit
   -- them, or none once the peer has closed the connection.
   , transportRecv :: Int -> IO ByteString
+  -- | Whether there are bytes to receive that the transport has already taken
+  -- from the socket.
+  , transportPending :: IO Bool
+  -- | Receive once towards what 'transportRecv' gives only whole, such as a TLS
+  -- record. Gives how many bytes came, and whether all of it has come, or no
+  -- more will.
+  , transportGather :: IO (Int, Bool)
   -- | Close the connection and its socket. It mustn't block or throw: the
   -- pool closes connections with exceptions masked.
   , transportClose :: IO ()
@@ -105,11 +120,29 @@ data Response = Response
 -- check the server's version before sending it 'storeRequest',
 -- 'setManyRequest' or 'modifyRequest'.
 newConnection :: N.Socket -> IO Connection
-newConnection s = newConnectionWith s Transport
-  { transportSend = N.sendAll s . B.concat
-  , transportRecv = N.recv s
-  , transportClose = N.close s
-  }
+newConnection s = do
+  recv <- bufferedRecv (N.recvBuf s)
+  newConnectionWith s Transport
+    { transportSend = N.sendAll s . B.concat
+    , transportRecv = recv
+    , transportPending = return False
+    , transportGather = return (0, True)
+    , transportClose = N.close s
+    }
+
+-- | A transport's receive, from a function that receives at most the given
+-- number of bytes into a buffer and returns how many it received, 0 once the
+-- peer has closed the connection. A receive of at most 4 KiB goes into a
+-- buffer kept for every call, and is copied out; a larger one, into a buffer
+-- of its own.
+bufferedRecv :: (Ptr Word8 -> Int -> IO Int) -> IO (Int -> IO ByteString)
+bufferedRecv recvInto = do
+  scratch <- mallocPlainForeignPtrBytes minRecvSize
+  return $ \n -> if n > minRecvSize
+    then BI.createAndTrim n (`recvInto` n)
+    else withForeignPtr scratch $ \p -> do
+      got <- recvInto p n
+      B.packCStringLen (castPtr p, got)
 
 -- | Like 'newConnection', but sending and receiving through the given
 -- transport, which runs over the socket and closes it. 'checkIdle' still
@@ -171,10 +204,39 @@ peekSocket s = N.withFdSocket s $ \fd -> allocaBytes 1 $ \buffer -> peekInto fd 
 foreign import ccall unsafe "recv"
   c_recv :: CInt -> Ptr CChar -> CSize -> CInt -> IO CSsize
 
-foreign import capi "sys/socket.h value MSG_PEEK" msgPeek :: CInt
+foreign import capi unsafe "sys/socket.h value MSG_PEEK" msgPeek :: CInt
 
-foreign import capi "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
+foreign import capi unsafe "sys/socket.h value MSG_DONTWAIT" msgDontWait :: CInt
 #endif
+
+-- | Whether 'recvMore' has something to receive, if only that the connection
+-- is broken. Unlike a peek, this leaves the error of a broken connection for
+-- 'recvMore' to throw. Not for Windows, where it is always 'False'.
+isReadable :: Connection -> IO Bool
+#if defined(mingw32_HOST_OS)
+isReadable _ = return False
+#else
+isReadable (Connection s transport _) = do
+  pending <- transportPending transport
+  if pending then return True else N.withFdSocket s $ \fd -> allocaBytes 8 $ \pollfd -> do
+    -- A struct pollfd: the descriptor, then the events to look for.
+    pokeByteOff pollfd 0 fd
+    pokeByteOff pollfd 4 pollIn
+    (> 0) <$> throwErrnoIfMinus1Retry "poll" (c_poll pollfd 1 0)
+
+foreign import capi unsafe "poll.h poll"
+  c_poll :: Ptr () -> CULong -> CInt -> IO CInt
+
+foreign import capi unsafe "poll.h value POLLIN" pollIn :: CShort
+#endif
+
+-- | Wait until one of the connections' sockets has something to receive, or
+-- the transaction succeeds.
+waitReadable :: [Connection] -> STM () -> IO ()
+waitReadable connections other = bracket (mapM register connections) (mapM_ snd) $
+    atomically . foldr (orElse . fst) other
+  where
+    register (Connection s _ _) = N.withFdSocket s (threadWaitReadSTM . fromIntegral)
 
 -- | Send a request on the connection.
 sendRaw :: Connection -> ByteString -> IO ()
@@ -194,23 +256,62 @@ sendRequests (Connection _ transport _) = transportSend transport
 -- 'BadLength' before any of the value is read, as does one whose length is
 -- missing or malformed.
 recvResponse :: Connection -> IO Response
-recvResponse s = do
-  line <- recvLine s
-  case splitTokens line of
-    [] -> throwIO $ ProtocolError UnknownPkt { protocolError = "" }
-    code:tokens -> case tokens of
-      n:_ | code == "VA" -> do
-        value <- recvExact s =<< parseLength n
-        trailer <- recvLine s
-        unless (trailer == "\r") $ throwIO $ ProtocolError BadLength
-          { protocolError = "value is not followed by an empty line" }
-        return $ Response code tokens value
-      [] | code == "VA" -> throwIO $ ProtocolError BadLength { protocolError = "invalid value length" }
-      _ -> return $ Response code tokens B.empty
+recvResponse s = go Nothing
   where
-    -- 'recvExact' reads the value as it arrives, at most 64 KiB at a time, so
-    -- the memory it holds grows with the bytes that arrive, not with the
-    -- length claimed.
+    -- Not with 'recvMore': a thread of tls's own may still be receiving after
+    -- the handshake, and would take the first record.
+    go partial = takeResponse s partial >>= either (\partial' -> readChunk (missing partial') s >> go partial') return
+
+-- | A response with a value, of which only part has come: its length, tokens,
+-- the value so far, last piece first, and how many of its bytes are still to
+-- come.
+data Partial = Partial !Int [ByteString] [ByteString] !Int
+
+-- | The length of the whole response.
+responseLength :: Partial -> Int
+responseLength (Partial len _ _ _) = len
+
+-- | How many bytes of the value are still to come, if known.
+missing :: Maybe Partial -> Int
+missing = maybe 0 (\(Partial _ _ _ size) -> size)
+
+-- | Receive more of a response, once, and give how many bytes came. If the
+-- connection 'isReadable', this doesn't wait, except over TLS after a record
+-- without data, for the next one.
+recvMore :: Connection -> Maybe Partial -> IO Int
+recvMore s@(Connection _ transport _) partial = do
+  (gathered, whole) <- transportGather transport
+  given <- if whole then readChunk (missing partial) s else return 0
+  -- A record's bytes count as they come, and not again once it is whole.
+  return (if gathered > 0 then gathered else given)
+
+-- | Decode a response as 'recvResponse' does, from the bytes received already
+-- and the part that came before them. If they don't hold all of it, gives the
+-- part that has come, to go on from after 'recvMore'.
+takeResponse :: Connection -> Maybe Partial -> IO (Either (Maybe Partial) Response)
+takeResponse s partial = case partial of
+  Nothing -> takeLine s >>= maybe (return (Left Nothing)) start
+  Just (Partial len tokens pieces size) -> do
+    buffer <- readBuffer s
+    let (piece, rest) = B.splitAt size buffer
+        left = size - B.length piece
+    writeBuffer s rest
+    trailer <- if left > 0 then return Nothing else takeLine s
+    case trailer of
+      Nothing -> return $ Left $ Just $ Partial len tokens (piece : pieces) left
+      Just "\r" -> return $ Right $ Response "VA" tokens (B.concat (reverse (piece : pieces)))
+      Just _ -> throwIO $ ProtocolError BadLength { protocolError = "value is not followed by an empty line" }
+  where
+    start line = case splitTokens line of
+      [] -> throwIO $ ProtocolError UnknownPkt { protocolError = "" }
+      "VA" : tokens -> do
+        size <- parseLength (fromMaybe "" (listToMaybe tokens))
+        -- The line has lost its line feed, and CRLF comes after the value.
+        takeResponse s (Just (Partial (B.length line + 1 + size + 2) tokens [] size))
+      code : tokens -> return $ Right $ Response code tokens B.empty
+
+    -- The value is read as it arrives, at most 64 KiB at a time, so the memory
+    -- it takes grows with the bytes that arrive, not with the length claimed.
     parseLength x = case readDecimal x of
       Just n | n <= maxValueLength -> return n
       _ -> throwIO $ ProtocolError BadLength { protocolError = "invalid value length" }
@@ -301,28 +402,18 @@ maxLineLength = 8 * 1024
 
 -- | Receive one CRLF-terminated line, without the line-feed byte.
 recvLine :: Connection -> IO ByteString
-recvLine s = do
+recvLine s = takeLine s >>= maybe (readChunk 0 s >> recvLine s) return
+
+-- | Take a line as 'recvLine' does, if all of it has been received already.
+takeLine :: Connection -> IO (Maybe ByteString)
+takeLine s = do
   buffer <- readBuffer s
   case B.elemIndex 10 buffer of
-    Just i -> writeBuffer s (B.drop (i + 1) buffer) >> return (B.take i buffer)
+    Just i -> writeBuffer s (B.drop (i + 1) buffer) >> return (Just (B.take i buffer))
     Nothing
       | B.length buffer > maxLineLength ->
         throwIO $ ProtocolError BadLength { protocolError = "response line too long" }
-      | otherwise -> readChunk 0 s >> recvLine s
-
--- | Receive exactly the requested number of bytes.
-recvExact :: Connection -> Int -> IO ByteString
-recvExact s n
-  | n < 0 = throwIO $ ProtocolError BadLength { protocolError = "negative length" }
-  | otherwise = B.concat <$> go n []
-  where
-    go 0 acc = return (reverse acc)
-    go wanted acc = do
-      buffer <- readBuffer s
-      let takeN = min wanted (B.length buffer)
-      if takeN > 0
-        then writeBuffer s (B.drop takeN buffer) >> go (wanted - takeN) (B.take takeN buffer : acc)
-        else readChunk wanted s >> go wanted acc
+      | otherwise -> return Nothing
 
 -- | Receive through the first occurrence of a delimiter, including it. Throws
 -- 'BadLength' once it has read more than 1 MiB without the delimiter.
@@ -352,14 +443,19 @@ recvRawUntil end s = go B.empty
 maxRawLength :: Int
 maxRawLength = 1024 * 1024
 
-readChunk :: Int -> Connection -> IO ()
+readChunk :: Int -> Connection -> IO Int
 readChunk n (Connection _ transport ref) = do
-  chunk <- transportRecv transport (max 4096 (min maxRecvSize n))
+  chunk <- transportRecv transport (max minRecvSize (min maxRecvSize n))
   if B.null chunk then throwIO eofError else modifyIORef' ref (<> chunk)
+  return (B.length chunk)
 
--- | Largest single receive. 'N.recv' allocates a buffer of the full requested
--- size on every call, so asking for the whole remainder of a large value
--- turns reading it into quadratic allocation.
+-- | Smallest single receive.
+minRecvSize :: Int
+minRecvSize = 4096
+
+-- | Largest single receive. A receive of more than 'minRecvSize' allocates a
+-- buffer of the full requested size, so asking for the whole remainder of a
+-- large value turns reading it into quadratic allocation.
 maxRecvSize :: Int
 maxRecvSize = 64 * 1024
 
