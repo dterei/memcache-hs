@@ -382,7 +382,8 @@ ketamaServerForKey c k = do
             let s = servers V.! i
             alive <- isAlive c s
             if alive then return (Just s) else firstAlive is
-    firstAlive $ Ketama.owners ring $ Ketama.keyHash k
+    -- A lone server owns every key, so its keys aren't hashed.
+    firstAlive $ if V.length servers == 1 then [0] else Ketama.owners ring (Ketama.keyHash k)
 
 -- | Servers read from the cluster's 'MVar', with their ketama ring. The ring
 -- last built is cached with the servers it was built for, and reused while the
@@ -397,7 +398,9 @@ cachedRing c servers = do
         -- Install the new ring before building it, so concurrent requests
         -- share one build.
         else atomicModifyIORef' (cRingCache c) $ \(builtFor', ring) ->
-            let new | sameNames builtFor' servers = (servers, ring)
+            -- A ring is built before it is reused, as unbuilt it holds on to
+            -- the servers it was built for.
+            let new | sameNames builtFor' servers = ring `seq` (servers, ring)
                     | otherwise = withRing servers
             in (new, new)
 
