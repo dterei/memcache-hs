@@ -123,7 +123,7 @@ module Database.Memcache.Internal.Cluster (
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Internal.Ketama as Ketama
 import           Database.Memcache.Internal.Server
-import           Database.Memcache.Timeout (timeoutRestartable)
+import           Database.Memcache.Timeout (newTimeouts, timeoutRestartable)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (slotTaken))
@@ -144,7 +144,6 @@ import qualified Data.Text.Encoding       as T
 import           Data.Time.Clock          (NominalDiffTime)
 import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Data.Vector              as V
-import           System.Timeout
 import           UnliftIO.Exception       (Exception, SomeException, fromException, handle, throwIO, try)
 import           Database.Memcache.Internal.Socket (Response(..), WireKey, checkIdle, encodeKey, noOpRequest,
                                                     recvResponse, responseStatus, sendRaw, sendRequests)
@@ -329,6 +328,7 @@ newCluster hosts Options{..} = do
     s <- optsServerSpecsToServers optsServerOptions hosts
     let fixed = withRing (V.fromList s)
     cache <- newIORef fixed
+    timeouts <- newTimeouts (toMicroseconds optsTimeout)
     return $
         Cluster {
             cServers   = Right fixed,
@@ -336,7 +336,7 @@ newCluster hosts Options{..} = do
             cRetries   = optsServerRetries ,
             cFailDelay = toMicroseconds optsRetryDelay,
             cDeadDelay = optsDeadTimeout,
-            cTimeout   = toMicroseconds optsTimeout,
+            cTimeouts  = timeouts,
             cGetServerForKey = optsGetServerForKey,
             cStopRefresh = pure ()
         }
@@ -459,7 +459,7 @@ data Resend
 serverOp :: Cluster -> Server -> Resend -> (Response -> IO ()) -> ByteString -> IO Response
 {-# INLINE serverOp #-}
 serverOp c s resend check req = handle (\(OutOfStep err) -> throwIO err) $
-  retryOp c s PerAttempt $ \sent s' _ -> withSocket s' $ \connection -> do
+  retryOp c s $ \sent s' _ -> withSocket s' $ \connection -> do
     when (resend == SendOnce) $ do
       checkIdle connection
       writeIORef sent True
@@ -627,7 +627,7 @@ keyedBatchOp c requests = do
     -- Each reply has a timeout of its own, which recvUntilMN starts once it
     -- has read the reply before. The requests go as a list, so that over TLS
     -- each record holds whole requests or part of just one.
-    runBatch server items = retryOp c server PerReply $ \_ server' restartTimeout ->
+    runBatch server items = retryOp c server $ \_ server' restartTimeout ->
       withSocket server' $ \connection -> do
         sendRequests connection (map request items ++ [noOpRequest])
         recvUntilMN restartTimeout connection items []
@@ -757,7 +757,7 @@ serverOpExpecting c operation codes s = serverOp c s Resend (expectReply operati
 -- be ones that can be repeated.
 allOp' :: Cluster -> (Server -> IO a) -> IO [(Server, a)]
 {-# INLINE allOp' #-}
-allOp' c op = forAliveServers c $ \s -> retryOp c s PerAttempt (\_ s' _ -> op s')
+allOp' c op = forAliveServers c $ \s -> retryOp c s (\_ s' _ -> op s')
 
 -- | Run an action against every server not marked as failed, pairing each
 -- result with its server. Throws 'NoServersReady' if there are none.
@@ -771,20 +771,11 @@ forAliveServers c f = do
             res <- V.mapM f servers'
             return $ V.toList $ V.zip servers' res
 
--- | How an attempt's time is limited (see 'optsTimeout').
-data Timing
-  -- | The attempt has one timeout.
-  = PerAttempt
-  -- | Each reply has its own: the first counts from the start of the
-  -- attempt, and the attempt starts each later one once it has read the
-  -- reply before, with the action it is given.
-  | PerReply
-
 -- | Run an IO operation, retrying it up to the allowed number of retries if an
 -- exception is thrown, and marking the server as dead if every attempt fails.
--- Each attempt's time is limited as the @Timing@ says, and the attempt is
--- given an action that starts the next reply's timeout, which does nothing
--- for @PerAttempt@. Each attempt is given the server with a new @slotTaken@,
+-- Each attempt has one timeout, and is given an action that starts it again,
+-- which a batch runs once it has read a reply, to give the next one its own
+-- (see 'optsTimeout'). Each attempt is given the server with a new @slotTaken@,
 -- which 'withSocket' sets once it holds a slot in the server's pool. An
 -- attempt that runs out of time before that never reached the server. It is
 -- retried like any failure, but if it is the last attempt, it throws
@@ -797,9 +788,9 @@ data Timing
 -- request that mustn't be sent twice. A failure after that isn't retried,
 -- whatever retries are left: it marks the server dead, as the last attempt's
 -- failure does, and is rethrown.
-retryOp :: forall a. Cluster -> Server -> Timing -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
+retryOp :: forall a. Cluster -> Server -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
 {-# INLINE retryOp #-}
-retryOp Cluster{..} s timing op = go cRetries
+retryOp Cluster{..} s op = go cRetries
   where
     -- An attempt's exception is handled once 'try' has returned it, rather
     -- than in a handler. A handler runs with asynchronous exceptions masked,
@@ -813,15 +804,11 @@ retryOp Cluster{..} s timing op = go cRetries
         sent <- newIORef False
         try (attempt sent) >>= either (handleErrs n sent) return
 
-    -- One attempt at the operation, with its own timeout or timeouts and
-    -- @slotTaken@.
+    -- One attempt at the operation, with its own timeout and @slotTaken@.
     attempt :: IORef Bool -> IO a
     attempt sent = do
         taken <- newIORef False
-        let run = op sent s { slotTaken = Just taken }
-        mr <- case timing of
-            PerAttempt -> timeout cTimeout (run (return ()))
-            PerReply   -> timeoutRestartable cTimeout run
+        mr <- timeoutRestartable cTimeouts $ op sent s { slotTaken = Just taken }
         case mr of
             Just r  -> return r
             Nothing -> do

@@ -18,6 +18,7 @@ module Database.Memcache.Types.Cluster (
 import qualified Database.Memcache.Internal.Ketama as Ketama
 import           Database.Memcache.Types        (Key)
 import           Database.Memcache.Types.Server (Server)
+import           Database.Memcache.Timeout      (Timeouts)
 
 import           Control.Concurrent.MVar        (MVar)
 import           Data.IORef                     (IORef)
@@ -38,7 +39,7 @@ data Cluster = Cluster {
         cRetries         :: {-# UNPACK #-} !Int,
         cFailDelay       :: {-# UNPACK #-} !Int, -- ^ microseconds
         cDeadDelay       :: !NominalDiffTime,
-        cTimeout         :: {-# UNPACK #-} !Int, -- ^ microseconds
+        cTimeouts        :: !Timeouts,
         cGetServerForKey :: Cluster -> Key -> IO (Maybe Server),
         -- | Stop the thread that replaces the servers in 'cServers', as
         -- ElastiCache discovery's refresh thread does, so that it can't

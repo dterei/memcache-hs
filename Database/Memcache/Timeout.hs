@@ -1,111 +1,134 @@
-{-# LANGUAGE CPP #-}
-
 {-|
 Module      : Database.Memcache.Timeout
-Description : A timeout that its action can start again
+Description : Timeouts that share a thread
 Copyright   : (c) David Terei, 2026
 License     : BSD
 Maintainer  : code@davidterei.com
 Stability   : internal
 Portability : GHC
 
-A timeout that the action it limits can start again, with which the batches of
-"Database.Memcache.Internal.Cluster" give each reply a timeout of its own. Not
-exposed.
+The timeouts of a cluster's requests, all watched by one thread. A request can
+start its time again, as the batches of "Database.Memcache.Internal.Cluster" do
+for each reply. Not exposed.
 
-This module uses CPP, to leave out "GHC.Event" on Windows, and that is why it
-is a module of its own: CPP joins each line that ends in a backslash to the
-next, which breaks a string continued across lines with a string gap.
+'System.Timeout.timeout' sets a timer for each request instead, in a queue that
+the whole program shares. A change to that queue is stored as a thunk, and a
+thread that is paused while it evaluates one holds up every thread that changes
+the queue after it. With many busy threads, much of their time can go on that.
 -}
 module Database.Memcache.Timeout (
-        timeoutRestartable
+        Timeouts, newTimeouts, timeoutRestartable
     ) where
 
-import           Control.Concurrent       (forkIOWithUnmask, killThread, myThreadId, threadDelay, throwTo)
-#if !defined(mingw32_HOST_OS)
-import qualified Control.Concurrent       as Concurrent
-#endif
-import           Control.Concurrent.MVar  (newEmptyMVar, takeMVar, tryPutMVar)
+import           Control.Concurrent       (ThreadId, forkIOWithUnmask, killThread, myThreadId, threadDelay, throwTo)
+import           Control.Concurrent.MVar  (MVar, isEmptyMVar, newEmptyMVar, takeMVar, tryPutMVar)
 import qualified Control.Exception        as E
-import           Control.Monad            (unless, void, when)
-import           Data.IORef               (atomicWriteIORef, newIORef, readIORef)
-import           Data.Unique              (Unique, newUnique)
+import           Control.Monad            (foldM, unless, void, when, (<$!>))
+import           Data.IORef               (IORef, atomicWriteIORef, newIORef, readIORef)
+import           Data.Maybe               (fromMaybe, isNothing)
 import           GHC.Clock                (getMonotonicTimeNSec)
-#if !defined(mingw32_HOST_OS)
-import qualified GHC.Event                as Event
-#endif
+import           GHC.Conc                 (TVar, ThreadStatus (..), atomically, newTVarIO, readTVar, threadStatus,
+                                           writeTVar)
+
+-- | A time limit in microseconds, the thread that watches, if any, or that is
+-- about to fork the one that will, and the actions running under the limit,
+-- some of which may have finished.
+data Timeouts = Timeouts !Int !(TVar (Maybe ThreadId, [Running]))
+
+data Running = Running
+  { worker   :: !ThreadId
+  -- | On the monotonic clock, in nanoseconds.
+  , deadline :: !(IORef Integer)
+  -- | Filled by the action once it finishes, or before that by a thread that
+  -- is to interrupt it, with its own id.
+  , lock     :: !(MVar (Maybe ThreadId))
+  }
+
+newTimeouts :: Int -> IO Timeouts
+newTimeouts usecs = Timeouts usecs <$> newTVarIO (Nothing, [])
 
 -- | Like 'System.Timeout.timeout', but the action is given an action that
--- starts its time again, from the moment it is run, by moving its deadline.
--- Once the time first runs out, a watchdog thread reads the deadline: if it
--- has passed, the watchdog throws the action an exception of its own, and
--- otherwise it sleeps until the deadline and reads it again. The watchdog is
--- stopped once the action has finished, so the exception never reaches the
--- caller (see 'withWatchdog'). As with 'System.Timeout.timeout', a time below
--- zero means none, and zero gives 'Nothing' without running the action.
-timeoutRestartable :: Int -> (IO () -> IO a) -> IO (Maybe a)
-timeoutRestartable usecs action
+-- starts its time again, from the moment it is run. As with
+-- 'System.Timeout.timeout', a time below zero means none, and zero gives
+-- 'Nothing' without running the action.
+timeoutRestartable :: Timeouts -> (IO () -> IO a) -> IO (Maybe a)
+timeoutRestartable timeouts@(Timeouts usecs running) action
     | usecs < 0 = Just <$> action (return ())
     | usecs == 0 = return Nothing
     | otherwise = do
-        worker <- myThreadId
-        expired <- TimedOut <$> newUnique
-        deadline <- newIORef =<< later
-        let restart = later >>= atomicWriteIORef deadline
-            -- Sleep at most 1,000 s at a time, which threadDelay takes on
-            -- any platform, and check again.
-            watch = do
-                now <- nanoseconds
-                end <- readIORef deadline
-                if now < end
-                    then threadDelay (fromInteger (min 1000000000 ((end - now) `div` 1000 + 1))) >> watch
-                    else throwTo worker expired
-        E.handleJust (\e -> if e == expired then Just () else Nothing) (const (return Nothing)) $
-            withWatchdog usecs watch (Just <$> action restart)
+        !mine <- Running <$> myThreadId <*> (newIORef =<< later) <*> newEmptyMVar
+        E.handleJust (\e -> if e == TimedOut (lock mine) then Just () else Nothing) (const (return Nothing)) $
+            E.bracket_ (start mine) (E.uninterruptibleMask_ (finish mine)) $
+                Just <$> action (later >>= atomicWriteIORef (deadline mine))
   where
-    nanoseconds = toInteger <$> getMonotonicTimeNSec
-    later = (+ toInteger usecs * 1000) <$> nanoseconds
+    later = (+ toInteger usecs * 1000) <$!> nanoseconds
 
--- | Run an action with a watchdog thread, started once the given time has
--- passed, and stopped once the action has finished. The watchdog claims a
--- lock before it does anything else, and the cleanup either takes the lock
--- first, so that the watchdog, if it starts, does nothing, or kills the
--- watchdog that holds it, as 'System.Timeout.timeout' does. On the threaded
--- runtime, as in 'System.Timeout.timeout', the system's timer manager starts
--- the watchdog, so an action that finishes in time starts no thread.
--- Elsewhere there is no timer manager, and the watchdog starts at once, as the
--- thread of 'System.Timeout.timeout' does: the watch begins by sleeping until
--- the deadline.
-withWatchdog :: Int -> IO () -> IO a -> IO a
-withWatchdog usecs watch run = do
-    lock <- newEmptyMVar
-    let start = void $ forkIOWithUnmask $ \unmask -> unmask $ do
-            claimed <- tryPutMVar lock . Just =<< myThreadId
-            when claimed watch
-        -- True if the watchdog never claimed the lock.
-        stop = do
-            first <- tryPutMVar lock Nothing
-            unless first $ takeMVar lock >>= mapM_ killThread
-            return first
-    startAfter usecs start stop
+    start mine = do
+        (unwatched, watcher) <- atomically $ do
+            (current, others) <- readTVar running
+            let !watcher = fromMaybe (worker mine) current
+            writeTVar running (Just watcher, mine : others)
+            return (isNothing current, watcher)
+        -- After forkProcess the child has the state, but not the thread.
+        ended <- (`elem` [ThreadFinished, ThreadDied]) <$> threadStatus watcher
+        when (unwatched || ended) $ void $ forkIOWithUnmask $ \unmask -> unmask (watch timeouts watcher)
+
+    finish mine = do
+        first <- tryPutMVar (lock mine) Nothing
+        unless first $ takeMVar (lock mine) >>= mapM_ killThread
+
+-- | Take over from the given thread, unless another has, and interrupt the
+-- actions whose time runs out, until none is running. Finished actions stay on
+-- the list until this looks through it, so it does that every 10 ms, before
+-- many build up. With many still running it waits longer, or looking would take
+-- much of the time. It never waits longer than the limit, so it sees each
+-- action by about when the action's time runs out.
+watch :: Timeouts -> ThreadId -> IO ()
+watch (Timeouts usecs running) before = do
+    me <- myThreadId
+    replaced <- atomically $ do
+        (watcher, actions) <- readTVar running
+        let replaced = watcher == Just before
+        when replaced $ writeTVar running (Just me, actions)
+        return replaced
+    when replaced $ go me (period 0)
   where
-#if !defined(mingw32_HOST_OS)
-    startAfter time start stop
-        | Concurrent.rtsSupportsBoundThreads = do
-            manager <- Event.getSystemTimerManager
-            E.bracket (Event.registerTimeout manager time start)
-                (\key -> E.uninterruptibleMask_ $ do
-                    first <- stop
-                    when first $ Event.unregisterTimeout manager key)
-                (const run)
-#endif
-    startAfter _ start stop = E.bracket_ start (E.uninterruptibleMask_ stop) run
+    period left = min usecs (10000 + 10 * left)
+
+    go me wait = do
+        threadDelay wait
+        actions <- atomically $ (snd <$> readTVar running) <* writeTVar running (Just me, [])
+        now <- nanoseconds
+        left <- foldM (check now) [] actions
+        rest <- atomically $ do
+            rest <- (map snd left ++) . snd <$> readTVar running
+            writeTVar running $! if null rest then (Nothing, []) else (Just me, rest)
+            return rest
+        unless (null rest) $ go me $ minimum (period (length left) : map (untilEnd now . fst) left)
+
+    untilEnd now end = fromInteger (min (toInteger usecs) ((end - now) `div` 1000 + 1))
+
+    check now left one = do
+        unfinished <- isEmptyMVar (lock one)
+        end <- readIORef (deadline one)
+        if unfinished && end <= now
+            then left <$ interrupt one
+            else return (if unfinished then (end, one) : left else left)
+
+    -- In a thread of its own, as throwTo waits for an action that can't be
+    -- interrupted yet.
+    interrupt one = forkIOWithUnmask $ \unmask -> unmask $ do
+        claimed <- tryPutMVar (lock one) . Just =<< myThreadId
+        when claimed $ throwTo (worker one) (TimedOut (lock one))
+
+nanoseconds :: IO Integer
+nanoseconds = toInteger <$> getMonotonicTimeNSec
 
 -- | Thrown by 'timeoutRestartable' to the action it runs, once the action's
--- time has run out. Each call makes its own, and catches only that one. Like
+-- time has run out. Each call catches only the one with its own lock. Like
 -- the exception of 'System.Timeout.timeout', it is asynchronous, so that
 -- handlers for synchronous exceptions let it through.
-newtype TimedOut = TimedOut Unique
+newtype TimedOut = TimedOut (MVar (Maybe ThreadId))
   deriving Eq
 
 instance Show TimedOut where
