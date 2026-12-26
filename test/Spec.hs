@@ -32,22 +32,23 @@ import           Control.Concurrent        (MVar, ThreadId, forkIO, getNumCapabi
 import           Control.Exception         (MaskingState (..), SomeException, bracket,
                                             displayException, finally, getMaskingState, mask_,
                                             try, uninterruptibleMask_)
-import           Control.Monad             (filterM, forM_, forever, replicateM_, unless, void,
+import           Control.Monad             (filterM, forM_, forever, replicateM, replicateM_, unless, void,
                                             when, (>=>))
 import           Data.Either               (isLeft, isRight)
 import           Data.Foldable             (toList)
-import           Data.IORef                (atomicModifyIORef', newIORef, readIORef,
+import           Data.IORef                (atomicModifyIORef', modifyIORef', newIORef, readIORef,
                                             writeIORef)
 import           Data.List                 (find, isInfixOf, isPrefixOf, nub, sort)
 import           Foreign.Marshal.Alloc     (mallocBytes)
 import           GHC.Clock                 (getMonotonicTime)
-import           GHC.Conc                  (ThreadStatus (..), getAllocationCounter, threadStatus)
+import           GHC.Conc                  (ThreadStatus (..), getAllocationCounter, readTVarIO,
+                                            threadStatus)
 import           System.IO.Error           (isDoesNotExistError)
 import           System.Mem                (performMajorGC)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
                                             asyncThreadId, cancel, forConcurrently, mapConcurrently,
-                                            wait)
+                                            wait, withAsync)
 import           UnliftIO.Exception        (tryIO)
 
 main :: IO ()
@@ -398,9 +399,9 @@ main = hspec $ do
     it "reads through a delimiter split across packets" $
       bracket (N.socketPair N.AF_UNIX N.Stream 0) closePair $ \(left, right) -> do
         connection <- newConnection left
-        _ <- forkIO $ N.sendAll right "CONFIG x\r\nEN" >> threadDelay 1000 >> N.sendAll right "D\r\nrest"
+        _ <- forkIO $ N.sendAll right "CONFIG x\r\nEN" >> threadDelay 1000 >> N.sendAll right "D\r\nrest\r\n"
         recvRawUntil "END\r\n" connection `shouldReturn` "CONFIG x\r\nEND\r\n"
-        recvExact connection 4 `shouldReturn` "rest"
+        recvLine connection `shouldReturn` "rest\r"
 
     -- The client reads a line, and with it the first 2,045 bytes of the first
     -- reply, before the rest is sent. So its 4 KiB reads are out of step with
@@ -611,6 +612,425 @@ main = hspec $ do
         [MR "VA 2 f0 c2 O1\r\nb1\r\n", MR "VA 2 f0 c4 O3\r\nb2\r\n", MR "MN\r\n"] $ \_ _ client ->
           Client.getMany client ["a1", "b1", "a2", "b2", "a3"] `shouldReturn`
             [("a1", ("a1", 0, 1)), ("b1", ("b1", 0, 2)), ("b2", ("b2", 0, 4)), ("a3", ("a3", 0, 5))]
+
+    -- Server a answers only once server b has its batch, which it would never
+    -- get if the batches went one server after another.
+    it "sends the servers their batches at the same time" $ do
+      bHasBatch <- newEmptyMVar
+      withTwoConnectedServers Client.def
+        [RunThen (readMVar bHasBatch) (MR "VA 1 f0 c1 O0\r\nx\r\n"), MR "MN\r\n"]
+        [RunThen (putMVar bHasBatch ()) (MR "VA 1 f0 c2 O1\r\ny\r\n"), MR "MN\r\n"] $ \_ _ client ->
+          Client.getMany client ["a1", "b1"] `shouldReturn` [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
+    -- Server b has no connection open, which mustn't keep server c waiting.
+    it "sends every server with an open connection its batch at the same time" $ do
+      cHasBatch <- newEmptyMVar
+      withMockMemcached supportedVersion
+        [RunThen (readMVar cHasBatch) (MR "VA 1 f0 c1 O0\r\nx\r\n"), MR "MN\r\n"] $ \a ->
+        withMockMemcached supportedVersion [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \b ->
+        withMockMemcached supportedVersion
+          [RunThen (putMVar cHasBatch ()) (MR "VA 1 f0 c3 O2\r\nz\r\n"), MR "MN\r\n"] $ \c -> do
+          client <- clientFor Client.def [("a", a), ("b", b), ("c", c)]
+          connectTo client [a, c]
+          Client.getMany client ["a", "b", "c"] `shouldReturn`
+            [("a", ("x", 0, 1)), ("b", ("y", 0, 2)), ("c", ("z", 0, 3))]
+
+    -- Server a has a batch more than server b.
+    it "sends each server its batches one after another" $ do
+      let hit (n :: Int) = MR ("VA 1 f0 c" <> C.pack (show n) <> " O" <> C.pack (show n) <> "\r\nx\r\n")
+          keys = [C.pack ("a" <> show i) | i <- [0 .. 299 :: Int]]
+      withTwoConnectedServers Client.def
+        (map hit [0 .. 255] <> [MR "MN\r\n"] <> map hit [256 .. 299] <> [MR "MN\r\n"])
+        [MR "VA 1 f0 c300 O300\r\ny\r\n", MR "MN\r\n"] $ \a _ client -> do
+          Client.getMany client (keys <> ["b"]) `shouldReturn`
+            ([(key, ("x", 0, n)) | (key, n) <- zip keys [0 ..]] <> [("b", ("y", 0, 300))])
+          batchEnds <$> mockRequests a `shouldReturn` [257, 302]
+
+    it "sends only a server that fails its batch again" $
+      withTwoConnectedServers fastFailover
+        [CloseConnection, MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"]
+        [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n", MR "VA 1 c3\r\nz\r\n"] $ \a b client -> do
+          Client.getMany client ["a1", "b1"] `shouldReturn` [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+          mockRequests a `shouldReturn`
+            ["version\r\n", "mg a1 v f c q O0\r\n", "version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+          -- Server b's connection is still open, and serves the next request.
+          Client.get client "b2" `shouldReturn` Just ("z", 0, 3)
+          mockRequests b `shouldReturn`
+            ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n", "mg b2 v f c\r\n"]
+
+    it "waits once before it retries servers that failed at the same time" $ do
+      let failing n = withMockMemcached supportedVersion
+            [CloseConnection, MR ("VA 1 f0 c1 O" <> n <> "\r\nx\r\n"), MR "MN\r\n"]
+          keys = ["a", "b", "c"]
+      failing "0" $ \a -> failing "1" $ \b -> failing "2" $ \c -> do
+        client <- clientFor Client.def { Client.optsRetryDelay = 0.5 } (zip keys [a, b, c])
+        connectTo client [a, b, c]
+        start <- getMonotonicTime
+        Client.getMany client keys `shouldReturn` [(key, ("x", 0, 1)) | key <- keys]
+        elapsed <- subtract start <$> getMonotonicTime
+        elapsed `shouldSatisfy` (\t -> t >= 0.5 && t < 1.2)
+
+    -- Server a closes its first connection before it can be sent its batch.
+    it "sends the other servers their batches when one can't be reached at first" $
+      withMockServer
+        [CloseConnection, MR "VERSION 1.6.24\r\n", MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] $ \a ->
+      withMockMemcached supportedVersion [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \b -> do
+        client <- clientFor fastFailover [("a", a), ("b", b)]
+        connectTo client [b]
+        Client.getMany client ["a1", "b1"] `shouldReturn` [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
+    -- A third attempt at server b's batch would be recorded.
+    it "marks only a server dead whose batch fails at every attempt" $
+      withTwoConnectedServers fastFailover
+        [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n", MR "VA 1 c3\r\nz\r\n"]
+        [Noop, MR "XX O1\r\n", Noop, MR "XX O1\r\n", Noop, Noop] $ \a b client -> do
+          Client.getMany client ["a1", "b1"] `shouldThrow` (== ProtocolError (UnknownStatus "XX"))
+          mockRequests b `shouldReturn`
+            [ "version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"
+            , "version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n" ]
+          deadPorts client `shouldReturn` [mockPort b]
+          -- Server a's connection is still open, and serves the next request.
+          Client.get client "a2" `shouldReturn` Just ("z", 0, 3)
+          mockRequests a `shouldReturn`
+            ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n", "mg a2 v f c\r\n"]
+
+    -- An error reply is an answer, not a failure of the server. The next request
+    -- needs a new connection, as the batch's last reply is still to be read.
+    it "throws a server's error reply without sending its batch again" $
+      withTwoConnectedServers fastFailover
+        [MR "CLIENT_ERROR bad\r\n", MR "MN\r\n", MR "VA 1 c3\r\nz\r\n"]
+        [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \a _ client -> do
+          Client.getMany client ["a1", "b1"] `shouldThrow` isBadCommand
+          deadPorts client `shouldReturn` []
+          _ <- waitForRequests a 3
+          Client.get client "a2" `shouldReturn` Just ("z", 0, 3)
+          mockRequests a `shouldReturn`
+            ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n", "version\r\n", "mg a2 v f c\r\n"]
+
+    -- Server b is silent for longer than the timeout, but only while server
+    -- a's replies are read.
+    it "doesn't count the time it reads one server's replies against another" $
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        (map (DelayMS 200) [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"])
+        [DelayMS 700 (MR "VA 1 f0 c3 O2\r\nz\r\n"), MR "MN\r\n"] $ \_ _ client ->
+          Client.getMany client ["a1", "a2", "b1"] `shouldReturn`
+            [("a1", ("x", 0, 1)), ("a2", ("y", 0, 2)), ("b1", ("z", 0, 3))]
+
+    it "fails after one timeout when every server stops answering" $
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        [Noop, Noop, Noop] [Noop, Noop, Noop] $ \_ _ client ->
+          timeout 850000 (Client.getMany client ["a1", "b1"]) `shouldThrow` (== ClientError Timeout)
+
+    -- Each server sends its first reply and part of the second.
+    forM_ waysToConnect $ \(how, connect) ->
+      it ("fails after one timeout when every server stops part-way through its replies" <> how) $ do
+        let stopping n = withMockMemcached supportedVersion
+              [MR ("VA 1 f0 c1 O" <> n <> "\r\nx\r\nVA"), Noop, Noop, Noop]
+            opts = oneAttempt
+              { Client.optsTimeout = 0.5, Client.optsServerSpecsToServers = mapM . Server.newServerWith connect }
+        stopping "0" $ \a -> stopping "2" $ \b -> stopping "4" $ \c -> stopping "6" $ \d -> do
+          client <- clientFor opts [("a", a), ("b", b), ("c", c), ("d", d)]
+          connectTo client [a, b, c, d]
+          timeout 850000 (Client.getMany client ["a1", "a2", "b1", "b2", "c1", "c2", "d1", "d2"])
+            `shouldThrow` (== ClientError Timeout)
+
+    -- Server a's first reply comes in five parts, 0.2 s apart.
+    it "counts a timeout for a whole reply, not for each part of it" $
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        (map (DelayMS 200 . MR) ["VA 1", " f0", " c1", " O0\r\n", "x\r\nMN\r\n"] <> [Noop])
+        [MR "VA 1 f0 c2 O4\r\ny\r\n", MR "MN\r\n"] $ \_ _ client ->
+          Client.getMany client ["a1", "a2", "a3", "a4", "b1"] `shouldThrow` (== ClientError Timeout)
+
+    -- Half of each server's value comes 0.3 s after half of the other's, as it
+    -- can over a slow link that they share.
+    it "starts the timeout again when as many bytes have come as the longest reply has" $ do
+      let half = B.replicate 500 120
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        [MR ("VA 1000 f0 c1 O0\r\n" <> half), DelayMS 600 (MR (half <> "\r\nMN\r\n")), Noop]
+        [DelayMS 300 (MR ("VA 1000 f0 c2 O2\r\n" <> half)), DelayMS 600 (MR (half <> "\r\nMN\r\n")), Noop] $
+          \_ _ client -> Client.getMany client ["a1", "a2", "b1", "b2"] `shouldReturn`
+            [("a1", (half <> half, 0, 1)), ("b1", (half <> half, 0, 2))]
+
+    -- The same, but as over TLS, where nothing is known of a reply until all of
+    -- a record, here a line, has come.
+    it "starts the timeout again when as many bytes have come as a TLS record holds" $ do
+      let half = B.replicate 10000 32
+      withTwoConnectedServers
+        oneAttempt { Client.optsTimeout = 0.5, Client.optsServerSpecsToServers = mapM . Server.newServerWith lineByLine }
+        [MR ("VA 1 f0 c1 O0" <> half), DelayMS 600 (MR (half <> "\r\nx\r\nMN\r\n")), Noop]
+        [DelayMS 300 (MR ("VA 1 f0 c2 O2" <> half)), DelayMS 600 (MR (half <> "\r\ny\r\nMN\r\n")), Noop] $
+          \_ _ client -> Client.getMany client ["a1", "a2", "b1", "b2"] `shouldReturn`
+            [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
+    -- Server a's value comes in parts, 0.2 s apart. Server b sends a longer
+    -- one, and then part of a shorter one.
+    it "doesn't start the timeout again when only the shortest reply has as few bytes as have come" $ do
+      let part = B.replicate 100 120
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        (map (DelayMS 200 . MR) ["VA 1000 f0 c1 O0\r\n", part, part, part, B.replicate 700 120 <> "\r\n"] <> [Noop])
+        (MR ("VA 2000 f0 c2 O4\r\n" <> B.replicate 2000 121 <> "\r\nVA 9 f0 c3 O5\r\ny") : replicate 3 Noop) $
+          \_ _ client -> timeout 1000000 (Client.getMany client ["a1", "a2", "a3", "a4", "b1", "b2"])
+            `shouldThrow` (== ClientError Timeout)
+
+    -- Server a stops in a short reply. Server b sends the first line of its own in
+    -- parts, 0.2 s apart, so the length of that reply isn't known.
+    it "doesn't start the timeout again for a short reply when the length of another isn't known" $
+      withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.5 }
+        [MR "VA 9 f0 c1 O0\r\nx", Noop, Noop]
+        (map (DelayMS 200 . MR) ("VA 1 f0 c2 O1" : replicate 3 (B.replicate 30 32)) <> [Noop, Noop]) $
+          \_ _ client -> timeout 1000000 (Client.getMany client ["a1", "b1", "b2", "b3", "b4"])
+            `shouldThrow` (== ClientError Timeout)
+
+    -- Neither server answers the version check of a new connection.
+    it "fails after one timeout when no server can be reached" $
+      withMockServer [Noop, Noop] $ \a -> withMockServer [Noop, Noop] $ \b -> do
+        client <- clientFor oneAttempt { Client.optsTimeout = 0.5 } [("a", a), ("b", b)]
+        timeout 850000 (Client.getMany client ["a1", "b1"]) `shouldThrow` (== ClientError Timeout)
+
+    forM_ [("nothing", Noop), ("part of a reply", MR "VA 9 f0 c1 O0\r\nx")] $ \(what, reply) ->
+      it ("counts a timeout only against the server that sent " <> what) $
+        withTwoConnectedServers oneAttempt { Client.optsTimeout = 0.3 }
+          [reply, Noop, Noop] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n", MR "VA 1 c3\r\nz\r\n"] $ \a b client -> do
+            timeout 5000000 (Client.getMany client ["a1", "b1"]) `shouldThrow` (== ClientError Timeout)
+            deadPorts client `shouldReturn` [mockPort a]
+            Client.get client "b2" `shouldReturn` Just ("z", 0, 3)
+            length . filter (== "version\r\n") <$> mockRequests b `shouldReturn` 1
+
+    it "reads a server's replies wherever they are split" $ do
+      let replies = "VA 1 f0 c1 O0\r\nw\r\nVA 2 f0 c2 O1\r\nxy\r\nMN\r\n"
+      forM_ [1 .. B.length replies - 1] $ \cut -> do
+        let (start, end) = B.splitAt cut replies
+        withTwoConnectedServers Client.def
+          [MR start, DelayMS 5 (MR end), Noop] [MR "VA 1 f0 c3 O2\r\nz\r\n", MR "MN\r\n"] $ \_ _ client ->
+            Client.getMany client ["a1", "a2", "b1"] `shouldReturn`
+              [("a1", ("w", 0, 1)), ("a2", ("xy", 0, 2)), ("b1", ("z", 0, 3))]
+
+    -- The call looks at server a's connection between server b's replies, which
+    -- come once server a has reset it.
+    it "throws the error of a connection that a server reset" $ do
+      reset <- newEmptyMVar
+      withTwoConnectedServers oneAttempt
+        [ReplyThenReset "" reset]
+        [RunThen (takeMVar reset) (MR "VA 1 f0 c1 O0\r\nx\r\n"), DelayMS 100 (MR "MN\r\n")] $ \_ _ client ->
+          Client.getMany client ["b1", "a1"] `shouldThrow` anyIOException
+
+    -- Another request holds server a's only connection until server b has its
+    -- batch.
+    it "sends a server its batch while the first server's connection is in use" $
+      withTwoConnectedServers (oneConnection Client.def { Client.optsTimeout = 30 })
+        [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n"] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \a b client -> do
+          many <- withConnectionsTo client [a] $
+            async (Client.getMany client ["a1", "b1"])
+              <* (waitForRequests b 3 `shouldReturn` ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"])
+          timeout 5000000 (wait many) `shouldReturn` Just [("a1", ("x", 0, 1)), ("b1", ("y", 0, 2))]
+
+    -- Other requests hold the only connections.
+    forM_ [("one server's connection", take 1), ("any server's connection", id)] $ \(what, busy) ->
+      it ("times out waiting for " <> what) $
+        withTwoConnectedServers (oneConnection oneAttempt { Client.optsTimeout = 0.3 })
+          [Noop] [MR "VA 1 f0 c2 O1\r\ny\r\n", MR "MN\r\n"] $ \a b client -> do
+            withConnectionsTo client (busy [a, b]) $
+              timeout 5000000 (Client.getMany client ["a1", "b1"]) `shouldThrow` (== ClientError Timeout)
+            deadPorts client `shouldReturn` []
+            servers <- toList <$> Cluster.getServers client
+            mapM (readTVarIO . Server.waiting) servers `shouldReturn` [0, 0]
+
+    -- Server a doesn't read its batch, which is larger than the socket buffers.
+    -- Server b answers meanwhile.
+    it "times out sending a server its batch" $
+      withSilentListener $ \port _ _ ->
+      withMockMemcached supportedVersion
+        [DelayMS 50 (MR "HD c2 O0\r\n"), MR "MN\r\n", MR "VA 1 c2\r\ny\r\n"] $ \b -> do
+        let a = MockServer { mockPort = port, mockRequests = return [], mockClosed = return 0 }
+        client <- clientFor (smallBuffers (oneConnection oneAttempt)) [("a", a), ("b", b)]
+        connectTo client [a, b]
+        timeout 5000000 (Client.setMany client [("b", "y", 0, 0), ("a", C.replicate 250000 'x', 0, 0)])
+          `shouldThrow` (== ClientError Timeout)
+        deadPorts client `shouldReturn` [port]
+        -- The connection's place in the pool is free again.
+        timeout 5000000 (connectTo client [a]) `shouldReturn` Just ()
+        -- Server b's connection is still open, and serves the next request.
+        Client.get client "b" `shouldReturn` Just ("y", 0, 2)
+        length . filter (== "version\r\n") <$> mockRequests b `shouldReturn` 1
+
+    it "fails after one timeout when no server reads its batch" $
+      withSilentListener $ \portA _ _ -> withSilentListener $ \portB _ _ -> do
+        let silent port = MockServer { mockPort = port, mockRequests = return [], mockClosed = return 0 }
+            large = C.replicate 250000 'x'
+        client <- clientFor (smallBuffers oneAttempt { Client.optsTimeout = 0.5 }) [("a", silent portA), ("b", silent portB)]
+        connectTo client [silent portA, silent portB]
+        timeout 850000 (Client.setMany client [("a", large, 0, 0), ("b", large, 0, 0)])
+          `shouldThrow` (== ClientError Timeout)
+
+    -- Server a starts to read its second batch, which is larger than the socket
+    -- buffers, after 0.6 s. Both servers answer their second one in 0.6 s.
+    it "doesn't count the time it takes to send a batch against its replies" $
+      withTwoConnectedServers (smallBuffers oneAttempt { Client.optsTimeout = 1 })
+        [MR "HD c1 O0\r\nMN\r\n", DelayMS 600 Noop, DelayMS 600 (MR "HD c2 O0\r\nMN\r\n"), Noop]
+        [MR "HD c3 O1\r\n", MR "MN\r\n", DelayMS 600 (MR "HD c4 O1\r\n"), MR "MN\r\n"] $ \_ _ client -> do
+          let items size = [("a", C.replicate size 'x', 0, 0), ("b", "x", 0, 0)]
+          Client.setMany client (items 1) `shouldReturn` [("a", 1), ("b", 3)]
+          Client.setMany client (items 250000) `shouldReturn` [("a", 2), ("b", 4)]
+
+    -- Server a answers once server b has its batch, and server c has had time to
+    -- get its own.
+    it "sends servers at most 512 KiB together" $ do
+      sent <- newEmptyMVar
+      withMockMemcached supportedVersion [MR "HD c3 O2\r\n", MR "HD c4 O3\r\n", MR "MN\r\n"] $ \b ->
+        withMockMemcached supportedVersion [MR "HD c5 O4\r\n", MR "HD c6 O5\r\n", MR "MN\r\n"] $ \c -> do
+          let look = waitForRequests b 4 >> threadDelay 50000 >> mapM (fmap length . mockRequests) [b, c]
+              keys = ["a1", "a2", "b1", "b2", "c1", "c2"]
+          withMockMemcached supportedVersion
+            [RunThen (look >>= putMVar sent) (MR "HD c1 O0\r\n"), MR "HD c2 O1\r\n", MR "MN\r\n"] $ \a -> do
+            client <- clientFor Client.def { Client.optsTimeout = 30 } [("a", a), ("b", b), ("c", c)]
+            connectTo client [a, b, c]
+            Client.setMany client [(key, C.replicate 100000 'x', 0, 0) | key <- keys] `shouldReturn` zip keys [1 ..]
+            takeMVar sent `shouldReturn` [4, 1]
+
+    -- Server a doesn't answer until the end. The request for c2 needs the only
+    -- connection to server c, which the call has to give up as soon as server
+    -- c's replies are there, before or after the request starts to wait.
+    forM_ [("have arrived", False), ("are still to come", True)] $ \(state, late) ->
+      it ("gives back a connection that a request waits for, when its replies " <> state) $ do
+        [answerA, answerC] <- replicateM 2 newEmptyMVar
+        unless late $ putMVar answerC ()
+        withMockMemcached supportedVersion
+          [RunThen (readMVar answerA) (MR "VA 1 f0 c1 O0\r\nw\r\n"), MR "MN\r\n"] $ \a ->
+          withMockMemcached supportedVersion [MR "VA 1 f0 c2 O1\r\nx\r\n", MR "MN\r\n"] $ \b ->
+          withMockMemcached supportedVersion
+            [RunThen (readMVar answerC) (MR "VA 1 f0 c3 O2\r\ny\r\n"), MR "MN\r\n", MR "VA 1 c4\r\nz\r\n"] $ \c -> do
+            client <- clientFor (oneConnection Client.def { Client.optsTimeout = 30 }) [("a", a), ("b", b), ("c", c)]
+            connectTo client [a, b, c]
+            withAsync (Client.getMany client ["a1", "b1", "c1"]) $ \many -> do
+              _ <- waitForRequests a 2
+              _ <- waitForRequests c (if late then 2 else 3)
+              withAsync (Client.get client "c2") $ \other -> do
+                when late $ waitUntilBlocked other >> threadDelay 50000 >> putMVar answerC ()
+                timeout 5000000 (wait other) `shouldReturn` Just (Just ("z", 0, 4))
+              servers <- toList <$> Cluster.getServers client
+              mapM (readTVarIO . Server.waiting) servers `shouldReturn` [0, 0, 0]
+              putMVar answerA ()
+              wait many `shouldReturn` [("a1", ("w", 0, 1)), ("b1", ("x", 0, 2)), ("c1", ("y", 0, 3))]
+
+    -- Server a sends its first reply, and the rest of its second one only at the
+    -- end, while requests wait for both connections.
+    let long = C.pack (take 100000 (cycle ['a' .. 'z']))
+        reply = "VA 100000 f0 c2 O1\r\n" <> long <> "\r\n"
+    forM_ [ (part <> how, cut, connect)
+          | (part, cut) <- [("batch", 0), ("first line", 4), ("value", 70000), ("last line break", B.length reply - 1)]
+          , (how, connect) <- waysToConnect ] $ \(part, cut, connect) ->
+      it ("gives back a connection that a request waits for in the middle of another server's " <> part) $ do
+        finish <- newEmptyMVar
+        let (start, end) = B.splitAt cut reply
+        withTwoConnectedServers (oneConnection Client.def
+            { Client.optsTimeout = 30, Client.optsServerSpecsToServers = mapM . Server.newServerWith connect })
+          [ MR ("VA 1 f0 c1 O0\r\nw\r\n" <> start), RunThen (readMVar finish) (MR (end <> "MN\r\n")), Noop
+          , MR "VA 1 c3\r\nx\r\n" ]
+          [MR "VA 1 f0 c4 O2\r\ny\r\nMN\r\n", Noop, MR "VA 1 c5\r\nz\r\n"] $ \a b client ->
+            withAsync (Client.getMany client ["a1", "a2", "b1"]) $ \many -> do
+              _ <- waitForRequests a 3 >> waitForRequests b 3
+              withAsync (Client.get client "a3") $ \other -> do
+                waitUntilBlocked other
+                timeout 5000000 (Client.get client "b2") `shouldReturn` Just (Just ("z", 0, 5))
+                putMVar finish ()
+                wait other `shouldReturn` Just ("x", 0, 3)
+              wait many `shouldReturn` [("a1", ("w", 0, 1)), ("a2", (long, 0, 2)), ("b1", ("y", 0, 4))]
+
+    -- After the first batches, servers b and c read no more until they are told
+    -- to. Their second ones are larger than the socket buffers.
+    it "gives back a connection that a request waits for before it sends another batch" $ do
+      [readB, readC] <- replicateM 2 newEmptyMVar
+      let slow ready n = withMockMemcached supportedVersion
+            [ MR ("HD c1 O" <> n <> "\r\nMN\r\n"), RunThen (readMVar ready) Noop
+            , MR ("HD c2 O" <> n <> "\r\n"), MR "MN\r\n" ]
+          items size = [(key, C.replicate n 'x', 0, 0) | (key, n) <- [("a", 1), ("b", size), ("c", size)]]
+      withMockMemcached supportedVersion
+        [MR "HD c1 O0\r\n", MR "MN\r\n", MR "HD c2 O0\r\n", MR "MN\r\n", MR "VA 1 c3\r\nz\r\n"] $ \a ->
+        slow readB "1" $ \b -> slow readC "2" $ \c -> do
+          client <- clientFor (smallBuffers (oneConnection Client.def { Client.optsTimeout = 30 }))
+            [("a", a), ("b", b), ("c", c)]
+          connectTo client [a, b, c]
+          Client.setMany client (items 1) `shouldReturn` [("a", 1), ("b", 1), ("c", 1)]
+          withAsync (Client.setMany client (items 250000)) $ \many -> do
+            _ <- waitForRequests a 5
+            withAsync (Client.get client "a2") $ \other -> do
+              waitUntilBlocked other >> threadDelay 50000 >> putMVar readB ()
+              timeout 5000000 (wait other) `shouldReturn` Just (Just ("z", 0, 3))
+            putMVar readC ()
+            wait many `shouldReturn` [("a", 2), ("b", 2), ("c", 2)]
+
+    -- Server b answers last, and server a only once a request waits for b's
+    -- connection. The one for a2 needs a's.
+    it "reads a server's replies while a request waits for the connection to a silent one" $ do
+      [answerA, answerB] <- replicateM 2 newEmptyMVar
+      withTwoConnectedServers (oneConnection Client.def { Client.optsTimeout = 30 })
+        [RunThen (readMVar answerA) (MR "VA 1 f0 c1 O0\r\nw\r\n"), MR "MN\r\n", MR "VA 1 c2\r\nx\r\n"]
+        [RunThen (readMVar answerB) (MR "VA 1 f0 c3 O1\r\ny\r\n"), MR "MN\r\n", MR "VA 1 c4\r\nz\r\n"] $
+        \a b client -> withAsync (Client.getMany client ["a1", "b1"]) $ \many -> do
+          _ <- waitForRequests a 2 >> waitForRequests b 2
+          withAsync (Client.get client "b2") $ \other -> do
+            waitUntilBlocked other >> threadDelay 50000 >> putMVar answerA ()
+            timeout 5000000 (Client.get client "a2") `shouldReturn` Just (Just ("x", 0, 2))
+            putMVar answerB ()
+            wait other `shouldReturn` Just ("z", 0, 4)
+          wait many `shouldReturn` [("a1", ("w", 0, 1)), ("b1", ("y", 0, 3))]
+
+    -- Server b's replies are read out of turn, as a request waits for its
+    -- connection. Server a answers only at the end.
+    it "sends only a server that fails its batch again, whichever is read first" $ do
+      [answerA, closeB] <- replicateM 2 newEmptyMVar
+      withTwoConnectedServers (oneConnection fastFailover { Client.optsTimeout = 30 })
+        [RunThen (readMVar answerA) (MR "VA 1 f0 c1 O0\r\nw\r\n"), MR "MN\r\n"]
+        [ RunThen (readMVar closeB) CloseConnection, MR "VA 1 c2\r\nx\r\n"
+        , MR "VA 1 f0 c3 O1\r\ny\r\n", MR "MN\r\n" ] $ \a b client ->
+          withAsync (Client.getMany client ["a1", "b1"]) $ \many -> do
+            _ <- waitForRequests a 2 >> waitForRequests b 2
+            withAsync (Client.get client "b2") $ \other -> do
+              waitUntilBlocked other >> threadDelay 50000 >> putMVar closeB ()
+              timeout 5000000 (wait other) `shouldReturn` Just (Just ("x", 0, 2))
+            putMVar answerA ()
+            wait many `shouldReturn` [("a1", ("w", 0, 1)), ("b1", ("y", 0, 3))]
+            mockRequests a `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+
+    -- One call holds server b's only connection, and another gets keys from
+    -- both servers. It must give a's back while it waits for b's.
+    it "holds no connection while it waits for one" $ do
+      answer <- newEmptyMVar
+      withTwoConnectedServers (oneConnection Client.def { Client.optsTimeout = 30 })
+        [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n", MR "VA 1 c2\r\ny\r\n"]
+        [ RunThen (readMVar answer) (MR "VA 1 f0 c3 O0\r\nz\r\n"), MR "MN\r\n"
+        , MR "VA 1 f0 c4 O1\r\nw\r\n", MR "MN\r\n" ] $ \a b client ->
+          withAsync (Client.getMany client ["b1"]) $ \one -> do
+            _ <- waitForRequests b 2
+            withAsync (Client.getMany client ["a1", "b2"]) $ \both -> do
+              _ <- waitForRequests a 3
+              timeout 5000000 (Client.get client "a2") `shouldReturn` Just (Just ("y", 0, 2))
+              putMVar answer ()
+              wait one `shouldReturn` [("b1", ("z", 0, 3))]
+              wait both `shouldReturn` [("a1", ("x", 0, 1)), ("b2", ("w", 0, 4))]
+
+    -- Server b never answers the version check of the connection being opened.
+    it "holds no connection while it opens one" $
+      withMockMemcached supportedVersion
+        [MR "VA 1 f0 c1 O0\r\nx\r\n", MR "MN\r\n", MR "VA 1 c2\r\ny\r\n"] $ \a ->
+      withMockServer [Noop, Noop] $ \b -> do
+        client <- clientFor (oneConnection Client.def { Client.optsTimeout = 30 }) [("a", a), ("b", b)]
+        withAsync (Client.getMany client ["a1", "b1"]) $ \_ -> do
+          waitForRequests b 1 `shouldReturn` ["version\r\n"]
+          timeout 5000000 (Client.get client "a2") `shouldReturn` Just (Just ("y", 0, 2))
+
+    it "closes every server's connection when the caller is interrupted" $
+      withTwoConnectedServers (oneConnection Client.def { Client.optsTimeout = 30 })
+        [Noop, Noop, MR "VA 1 c1\r\nx\r\n"] [Noop, Noop, MR "VA 1 c2\r\ny\r\n"] $ \a b client ->
+          withAsync (Client.getMany client ["a1", "b1"]) $ \running -> do
+            waitForRequests a 3 `shouldReturn` ["version\r\n", "mg a1 v f c q O0\r\n", "mn\r\n"]
+            waitForRequests b 3 `shouldReturn` ["version\r\n", "mg b1 v f c q O1\r\n", "mn\r\n"]
+            timeout 5000000 (cancel running) `shouldReturn` Just ()
+            waitFor 1 (mockClosed a) `shouldReturn` 1
+            waitFor 1 (mockClosed b) `shouldReturn` 1
+            -- Their places in the pools are free again.
+            timeout 5000000 (Client.get client "a2") `shouldReturn` Just (Just ("x", 0, 1))
+            timeout 5000000 (Client.get client "b2") `shouldReturn` Just (Just ("y", 0, 2))
 
     -- A server's sid hashes its host and port, so two servers can have the
     -- same sid. They are still two servers, and each gets its own keys.
@@ -4932,17 +5352,79 @@ withTwoServerClient
   -> (MockServer -> MockServer -> Client.Client -> IO a) -> IO a
 withTwoServerClient as bs action =
   withMockMemcached supportedVersion as $ \a ->
+  withMockMemcached supportedVersion bs $ \b ->
+    clientFor Client.def [("a", a), ("b", b)] >>= action a b
+
+-- | Like 'withTwoServerClient', but the client is made with the given options
+-- and has a connection open to each server, on which 'Client.getMany' can send
+-- them their batches at the same time.
+withTwoConnectedServers
+  :: Client.Options -> [MockResponse] -> [MockResponse]
+  -> (MockServer -> MockServer -> Client.Client -> IO a) -> IO a
+withTwoConnectedServers opts as bs action =
+  withMockMemcached supportedVersion as $ \a ->
   withMockMemcached supportedVersion bs $ \b -> do
-    [serverA] <- serversFor [mockServerSpec a]
-    [serverB] <- serversFor [mockServerSpec b]
-    let route cluster key =
-          find (== if "a" `B.isPrefixOf` key then serverA else serverB) <$> Cluster.getServers cluster
-    client <- Client.newClient [mockServerSpec a, mockServerSpec b]
-      Client.def { Client.optsGetServerForKey = route }
+    client <- clientFor opts [("a", a), ("b", b)]
+    connectTo client [a, b]
     action a b client
-  where
-    -- Servers compare equal when they are for the same host and port.
-    serversFor specs = toList <$> (Cluster.getServers =<< Client.newClient specs Client.def)
+
+-- | Make the client's sockets take only about 200 KB that a server doesn't
+-- read, instead of some megabytes.
+smallBuffers :: Client.Options -> Client.Options
+smallBuffers opts = opts { Client.optsServerSpecsToServers = mapM . Server.newServerWith connect }
+  where connect s = N.setSocketOption s N.SendBuffer 4096 >> newConnection s
+
+-- | Ways to connect to a server, and how to name each in an example.
+waysToConnect :: [(String, N.Socket -> IO Connection)]
+waysToConnect = [("", newConnection), (", when connections give a line at a time", lineByLine)]
+
+-- | A connection that gives a whole line at a time, as TLS gives a record, but
+-- that takes more than that from the socket.
+lineByLine :: N.Socket -> IO Connection
+lineByLine s = do
+  gathered <- newIORef B.empty
+  let hasLine = B.elem 10 <$> readIORef gathered
+      gather = do
+        held <- hasLine
+        if held then return (0, True) else do
+          bytes <- N.recv s 4096
+          modifyIORef' gathered (<> bytes)
+          whole <- (B.null bytes ||) <$> hasLine
+          return (B.length bytes, whole)
+      line = do
+        (_, whole) <- gather
+        if not whole then line else do
+          held <- readIORef gathered
+          let (given, rest) = B.splitAt (maybe (B.length held) (+ 1) (B.elemIndex 10 held)) held
+          given <$ writeIORef gathered rest
+  newConnectionWith s Transport
+    { transportSend = N.sendAll s . B.concat, transportRecv = const line
+    , transportPending = hasLine, transportGather = gather, transportClose = N.close s }
+
+-- | A client that sends each key to the server whose name starts it.
+clientFor :: Client.Options -> [(B.ByteString, MockServer)] -> IO Client.Client
+clientFor opts mocks = Client.newClient (map (mockServerSpec . snd) mocks) opts
+  { Client.optsGetServerForKey = \cluster key ->
+      let ports = [show (mockPort mock) | (name, mock) <- mocks, name `B.isPrefixOf` key]
+      in find ((`elem` ports) . Server.serverPort) <$> Cluster.getServers cluster }
+
+-- | Open one of the client's connections to each of the given servers.
+connectTo :: Client.Client -> [MockServer] -> IO ()
+connectTo client mocks = withConnectionsTo client mocks (return ())
+
+-- | Run an action that holds one of the client's connections to each of the
+-- given servers.
+withConnectionsTo :: Client.Client -> [MockServer] -> IO a -> IO a
+withConnectionsTo client mocks action = do
+  servers <- toList <$> Cluster.getServers client
+  foldr (\s rest -> Server.withSocket s (const rest)) action
+    [s | s <- servers, Server.serverPort s `elem` map (show . mockPort) mocks]
+
+-- | The ports of the client's servers that are marked dead.
+deadPorts :: Client.Client -> IO [N.PortNumber]
+deadPorts client = do
+  dead <- filterM (fmap (/= 0) . readIORef . Server.failed) . toList =<< Cluster.getServers client
+  return (map (read . Server.serverPort) dead)
 
 -- | Like 'withTwoServerClient', but the client gives both servers the same
 -- sid, as two servers whose hosts and ports hash alike would have. The router
@@ -5106,7 +5588,7 @@ withSilentListener action =
         takeAll = forever $ do
           (connection, _) <- N.accept listener
           atomicModifyIORef' accepted (\earlier -> (connection : earlier, ()))
-          forkIO (serve connection)
+          forkIO (void (tryIO (serve connection)))
     bracket (forkIO takeAll) killThread $ \_ ->
       action port (readIORef idleClosed) firstClosed `finally` (readIORef accepted >>= mapM_ N.close)
 

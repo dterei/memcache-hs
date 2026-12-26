@@ -104,6 +104,8 @@ recv name reply = envWithCleanup replaying (\(Shared connection) -> closeConnect
       Shared <$> newConnectionWith sock Transport
         { transportSend = \_ -> return ()
         , transportRecv = receive
+        , transportPending = return True
+        , transportGather = return (0, True)
         , transportClose = N.close sock
         }
     -- Response has no NFData instance.
