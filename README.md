@@ -388,6 +388,29 @@ memcached servers.
 - `Loader` -- A tool to load random data of a certain size into a memcached
   server. Useful for priming a server for testing.
 
+## Benchmarks
+
+`memcache-bench` times the client with tasty-bench, and `memcache-load` puts it
+under load from many threads:
+
+```sh
+cabal bench memcache-bench
+cabal bench memcache-load --benchmark-options '--threads 16 --duration 10'
+```
+
+The `micro` and `overhead` groups measure CPU time: the protocol's pure parts,
+and the client's own work against servers emulated in memory. The `client` and
+`tls` groups measure wall-clock time against memcached servers they start, so
+they, like `memcache-load`, need memcached on your `PATH` (`tls` also needs
+`openssl`, and memcached built with TLS). Compare changes with the CPU-time
+groups, on a quiet machine, at the default single capability:
+
+```sh
+cabal bench memcache-bench --benchmark-options '-p /micro/||/overhead/ --csv before.csv'
+# change something
+cabal bench memcache-bench --benchmark-options '-p /micro/||/overhead/ --baseline before.csv --fail-if-slower 5'
+```
+
 ## Architecture Notes
 
 We're relying on `Data.Pool` for thread safety right now. Each server has its

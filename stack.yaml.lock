@@ -3,7 +3,14 @@
 # For more information, please see the documentation at:
 #   https://docs.haskellstack.org/en/stable/lock_files
 
-packages: []
+packages:
+- completed:
+    hackage: tasty-bench-0.4.1@sha256:c38a77747f14e8d26ca99869b879ee56099b04e5381a74a62255dcbab85aab84,2066
+    pantry-tree:
+      sha256: 73225e5e1354749b23760255e85766fedf5b7c214c3b069b76893c5b0456e4d1
+      size: 447
+  original:
+    hackage: tasty-bench-0.4.1
 snapshots:
 - completed:
     sha256: 48ac4445a1906866c846cd2a3a9c28fcdf3b2066237e49405dbe56ce1974a043
