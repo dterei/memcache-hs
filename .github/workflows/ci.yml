@@ -32,7 +32,7 @@ jobs:
         with:
           persist-credentials: false
       - id: generate
-        uses: freckle/stack-action/generate-matrix@a9ba6c5b57f789df43758cd3b34338c736105a3a # v5.8.0
+        uses: freckle/stack-action/generate-matrix@f4ae08cb4b0ca9077c511dfb3bdb6771e2c60815 # v5.8.2
     outputs:
       stack-yamls: ${{ steps.generate.outputs.stack-yamls }}
 
@@ -70,7 +70,7 @@ jobs:
       - id: os
         run: . /etc/os-release && echo "release=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
       - id: stack
-        uses: freckle/stack-action@a9ba6c5b57f789df43758cd3b34338c736105a3a # v5.8.0
+        uses: freckle/stack-action@f4ae08cb4b0ca9077c511dfb3bdb6771e2c60815 # v5.8.2
         with:
           stack-yaml: ${{ matrix.stack-yaml }}
           cache-prefix: ${{ steps.os.outputs.release }}/
