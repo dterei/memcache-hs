@@ -1151,8 +1151,8 @@ main = hspec $ do
         [MR "XX 2 O0\r\nMN\r\n", MR "MN\r\n", MR "VA 3 f2 c7\r\nfoo\r\n"] $ \server client -> do
           Client.getMany client ["one"] `shouldThrow` (== ProtocolError (UnknownStatus "XX"))
           Client.get client "two" `shouldReturn` Just ("foo", 2, 7)
-          mockRequests server `shouldReturn`
-            ["version\r\n", "mg one v f c q O0\r\n", "mn\r\n", "version\r\n", "mg two v f c\r\n"]
+          checksFirst <$> mockRequests server `shouldReturn`
+            ["version\r\n", "version\r\n", "mg one v f c q O0\r\n", "mn\r\n", "mg two v f c\r\n"]
 
     -- A SERVER_ERROR whose text names no status, as memcached's proxy sends
     -- when a backend fails, is a server failure in a batch too: the batch is
@@ -1165,9 +1165,9 @@ main = hspec $ do
         [MR "SERVER_ERROR backend failure\r\n", MR "MN\r\n", Noop, MR "VA 1 c5 O0\r\nv\r\nMN\r\n"] $
         \server client -> do
           Client.getMany client ["key"] `shouldReturn` [("key", ("v", 0, 5))]
-          mockRequests server `shouldReturn`
-            [ "version\r\n", "mg key v f c q O0\r\n", "mn\r\n"
-            , "version\r\n", "mg key v f c q O0\r\n", "mn\r\n" ]
+          checksFirst <$> mockRequests server `shouldReturn`
+            [ "version\r\n", "version\r\n"
+            , "mg key v f c q O0\r\n", "mn\r\n", "mg key v f c q O0\r\n", "mn\r\n" ]
           [s] <- toList <$> Cluster.getServers client
           readIORef (Server.failed s) `shouldReturn` 0
 
@@ -1181,9 +1181,10 @@ main = hspec $ do
         , Noop, Noop, MR "VA 1 c5 O0\r\nv\r\nVA 1 c1 O1\r\nw\r\nMN\r\n" ] $
         \server client -> do
           Client.getMany client ["a", "b"] `shouldReturn` [("a", ("v", 0, 5)), ("b", ("w", 0, 1))]
-          mockRequests server `shouldReturn`
-            [ "version\r\n", "mg a v f c q O0\r\n", "mg b v f c q O1\r\n", "mn\r\n"
-            , "version\r\n", "mg a v f c q O0\r\n", "mg b v f c q O1\r\n", "mn\r\n" ]
+          checksFirst <$> mockRequests server `shouldReturn`
+            [ "version\r\n", "version\r\n"
+            , "mg a v f c q O0\r\n", "mg b v f c q O1\r\n", "mn\r\n"
+            , "mg a v f c q O0\r\n", "mg b v f c q O1\r\n", "mn\r\n" ]
           [s] <- toList <$> Cluster.getServers client
           readIORef (Server.failed s) `shouldReturn` 0
 
@@ -1193,9 +1194,9 @@ main = hspec $ do
       withServerAndClientOpts fastFailover
         [MR "XX O0\r\n", MR "MN\r\n", MR "VA 3 f2 c7 O0\r\nfoo\r\n", MR "MN\r\n"] $ \server client -> do
           Client.getMany client ["one"] `shouldReturn` [("one", ("foo", 2, 7))]
-          mockRequests server `shouldReturn`
-            [ "version\r\n", "mg one v f c q O0\r\n", "mn\r\n"
-            , "version\r\n", "mg one v f c q O0\r\n", "mn\r\n" ]
+          checksFirst <$> mockRequests server `shouldReturn`
+            [ "version\r\n", "version\r\n"
+            , "mg one v f c q O0\r\n", "mn\r\n", "mg one v f c q O0\r\n", "mn\r\n" ]
 
     -- The mock closes the connection instead of answering the second request,
     -- so it never reads the first attempt's mn. The hit read before the close
@@ -5194,6 +5195,10 @@ main = hspec $ do
       opts { Client.optsServerOptions = Client.defaultServerOptions { Client.soNumResources = 1 } }
     -- 300 keys, more than a batch holds: a batch of 256, then one of 44.
     batchKeys = [C.pack ("key" <> show i) | i <- [0 .. 299 :: Int]]
+    -- The requests with the version checks moved to the front. The mock may
+    -- read a new connection's check before the last requests on the old one,
+    -- so its place varies.
+    checksFirst requests = filter (== "version\r\n") requests ++ filter (/= "version\r\n") requests
     -- Where each batch ended among the requests the mock received: the
     -- positions of the mn requests.
     batchEnds requests = [i | (i, "mn\r\n") <- zip [0 :: Int ..] requests]
