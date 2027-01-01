@@ -46,7 +46,8 @@ import           System.IO.Error           (isDoesNotExistError)
 import           System.Mem                (performMajorGC)
 import           System.Timeout            (timeout)
 import           UnliftIO.Async            (Async, AsyncCancelled (..), async, asyncOn,
-                                            asyncThreadId, cancel, mapConcurrently, wait)
+                                            asyncThreadId, cancel, forConcurrently, mapConcurrently,
+                                            wait)
 import           UnliftIO.Exception        (tryIO)
 
 main :: IO ()
@@ -1555,6 +1556,37 @@ main = hspec $ do
         (end - start) `shouldSatisfy` (< 2)
         mockRequests server `shouldReturn` ["version\r\n", "mn\r\n", "version\r\n", "mn\r\n"]
         readIORef (Server.failed s) `shouldReturn` 0
+
+    -- One thread watches a client's requests, for as long as there are any.
+    -- Here three that get no reply overlap, and three more follow once that
+    -- thread has ended, so that the first of them must start another.
+    it "times out each request at its own time, whichever others are running" $
+      withSilentListener $ \port _ _ -> do
+        client <- Client.newClient [ServerSpec "127.0.0.1" (show port) Auth.NoAuth]
+          fast { Client.optsServerRetries = 0, Client.optsDeadTimeout = 0 }
+        replicateM_ 2 $ do
+          times <- timeout 5000000 $ forConcurrently [0, 50, 290] $ \ms -> do
+            threadDelay (ms * 1000)
+            start <- getMonotonicTime
+            Client.get client "key" `shouldThrow` (== ClientError Timeout)
+            subtract start <$> getMonotonicTime
+          times `shouldSatisfy` maybe False (all (\time -> time >= 0.3 && time < 0.5))
+          threadDelay 100000
+
+    -- Some of these start while that thread goes through the ones it knows.
+    it "times out every one of many requests" $
+      withServerAndClientOpts (oneConnection fast { Client.optsServerRetries = 0, Client.optsTimeout = 0.02 }) [Noop] $
+        \_ client -> do
+          [s] <- toList <$> Cluster.getServers client
+          let request = Client.get client "key" `shouldThrow` (== ClientError Timeout)
+          finished <- Server.withSocket s $ \_ ->
+            timeout 10000000 $ forConcurrently [1 .. 100 :: Int] $ \_ -> replicateM_ 20 request
+          void finished `shouldBe` Just ()
+
+    it "leaves a thread alone once its request has finished" $
+      withServerAndClientOpts fast [MR "EN\r\n"] $ \_ client -> do
+        Client.get client "key" `shouldReturn` Nothing
+        threadDelay 500000
 
     -- The resolver ignores asynchronous exceptions until let go (after 5 s at
     -- most). Run as connecting runs, masked and holding a slot, the attempt

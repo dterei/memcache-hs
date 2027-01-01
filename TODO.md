@@ -12,11 +12,6 @@ Optional:
 - Simpler interface?
 - Configurable fail-over mode
 
-Performance:
-
-- System.Timeout forks a thread per server request on the non-threaded RTS and
-  on Windows; consider a shared timer.
-
 Nice-to-have:
 
 - Built-in modulo sharding (custom routing works through `optsGetServerForKey`)
