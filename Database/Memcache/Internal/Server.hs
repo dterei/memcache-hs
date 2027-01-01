@@ -30,8 +30,11 @@ server's 'failed' timestamp is used by cluster retry handling.
 -}
 module Database.Memcache.Internal.Server (
       -- * Server
-        Server(sid, failed), serverHost, serverPort, newServerDefault,
+        Server(sid, failed, waiting), serverHost, serverPort, newServerDefault,
         newServerWith, withSocket, close, closeAll,
+
+      -- * Holding connections
+        Held(..), tryTakeSocket,
 
       -- * ServerOptions
         ServerOptions(..), defaultServerOptions
@@ -53,6 +56,7 @@ import qualified Data.Pool as P
 import           Data.Pool (Pool)
 import           Data.Time.Clock          (NominalDiffTime)
 import           Database.Memcache.Types  (ServerSpec (..))
+import           GHC.Conc                 (atomically, newTVarIO, readTVar, writeTVar)
 import           UnliftIO.Exception
 
 import           Network.Socket           (HostName, ServiceName, getAddrInfo)
@@ -130,6 +134,7 @@ newServerWith fromSock serverOptions ServerSpec{..} = do
     gen <- newIORef 0
     pSock <- getNewPool serverOptions
     hl <- newLookup
+    waiters <- newTVarIO 0
     return Server
         { sid      = serverHash
         , pool     = pSock
@@ -139,6 +144,7 @@ newServerWith fromSock serverOptions ServerSpec{..} = do
         , failed   = fat
         , generation = gen
         , slotTaken = Nothing
+        , waiting = waiters
         , hostLookup = hl
         , fromSocket = fromSock
         }
@@ -153,23 +159,19 @@ newServerWith fromSock serverOptions ServerSpec{..} = do
 withSocket :: Server -> (Connection -> IO a) -> IO a
 {-# INLINE withSocket #-}
 withSocket svr act = mask $ \restore -> do
-    (slot, local) <- P.takeResource (pool svr)
+    free <- P.tryTakeResource (pool svr)
+    (slot, local) <- maybe wait return free
     -- Record that the request has stopped waiting (see 'slotTaken').
     mapM_ (`writeIORef` True) (slotTaken svr)
-    (born, conn) <- connectionIn slot `onException` P.destroyResource (pool svr) local slot
-    r <- restore (act conn) `onException` P.destroyResource (pool svr) local slot
-    stale <- (/= born) <$> currentGeneration svr
-    if stale
-      then P.destroyResource (pool svr) local slot
-      else do
-        P.putResource local slot
-        -- 'closeAll' may have run between the check and the put, and closed
-        -- the idle connections before this one was back. If so, close them
-        -- again, without letting an exception cut that short.
-        raced <- (/= born) <$> currentGeneration svr
-        when raced $ uninterruptibleMask_ $ P.destroyAllResources (pool svr)
+    held <- hold svr slot local <$> connectionIn slot
+      `onException` P.destroyResource (pool svr) local slot
+    r <- restore (act (connection held)) `onException` discard held
+    giveBack held
     return r
   where
+    wait = bracket_ (waiters (+ 1)) (waiters (subtract 1)) (P.takeResource (pool svr))
+    waiters f = atomically $ readTVar (waiting svr) >>= \n -> writeTVar (waiting svr) $! f n
+
     -- The slot's connection, opening one if the slot has none or closing and
     -- replacing one opened before the latest 'closeAll'. 'closeAll' may run
     -- while a connection is being opened, so check the new one too.
@@ -185,6 +187,43 @@ withSocket svr act = mask $ \restore -> do
             (ServerSpec (addr svr) (port svr) (auth svr))
           writeIORef slot (Just res)
           connectionIn slot
+
+-- | A connection taken from a server's pool. Whoever takes it must give it
+-- back or discard it, once, whatever exceptions come first.
+data Held = Held
+  { connection :: Connection
+  , giveBack   :: IO ()
+  , discard    :: IO ()
+  }
+
+hold :: Server -> Slot -> P.LocalPool Slot -> (Int, Connection) -> Held
+hold svr slot local (born, conn) = Held { connection = conn, giveBack = back, discard = destroy }
+  where
+    destroy = P.destroyResource (pool svr) local slot
+
+    back = do
+      stale <- (/= born) <$> currentGeneration svr
+      if stale
+        then destroy
+        else do
+          P.putResource local slot
+          -- 'closeAll' may have run between the check and the put, and closed
+          -- the idle connections before this one was back. If so, close them
+          -- again, without letting an exception cut that short.
+          raced <- (/= born) <$> currentGeneration svr
+          when raced $ uninterruptibleMask_ $ P.destroyAllResources (pool svr)
+
+-- | Take a connection that is open and free, if there is one, without waiting.
+-- Mask asynchronous exceptions first.
+tryTakeSocket :: Server -> IO (Maybe Held)
+tryTakeSocket svr = P.tryTakeResource (pool svr) >>= maybe (return Nothing) open
+  where
+    open (slot, local) = do
+      held <- readIORef slot
+      current <- currentGeneration svr
+      case held of
+        Just res@(born, _) | born == current -> return $ Just (hold svr slot local res)
+        _ -> Nothing <$ P.destroyResource (pool svr) local slot
 
 -- | Close the connections that are idle in the pool. Connections in use stay
 -- open and go back to the pool when their request finishes; 'closeAll' closes

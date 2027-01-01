@@ -100,6 +100,8 @@ transport store = do
         replies <- answer store (B.concat requests)
         modifyIORef' pending (++ replies)
     , transportRecv = recv
+    , transportPending = not . null <$> readIORef pending
+    , transportGather = return (0, True)
     , transportClose = return ()
     }
 

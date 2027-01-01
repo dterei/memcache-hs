@@ -25,6 +25,7 @@ import           Data.IORef
 import           Data.Ord                       (comparing)
 import           Data.Pool                      (Pool)
 import           Data.Time.Clock.POSIX          (POSIXTime)
+import           GHC.Conc                       (TVar)
 import           Network.Socket                 (HostName, ServiceName, Socket)
 
 -- | Memcached server connection.
@@ -56,6 +57,10 @@ data Server = Server {
         -- which never reached the server, from one that has taken a slot.
         -- 'Nothing' on the server itself.
         slotTaken :: Maybe (IORef Bool),
+        -- | How many requests are waiting for a connection, as others hold
+        -- them all. A batch operation that holds one then reads this server's
+        -- replies before the others' (see @keyedBatchOp@).
+        waiting :: TVar Int,
         -- | The server's host lookup, while one runs. New connections wait
         -- for it rather than start another.
         hostLookup :: Lookup,

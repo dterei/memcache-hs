@@ -328,7 +328,8 @@ get c k = do
 -- batch, and each later reply's starts once the reply before it has been
 -- read. So a server that sends each reply just in time can hold a batch of
 -- /n/ keys for about /n/ + 1 timeouts per attempt, as /n/ calls to 'get'
--- would.
+-- would. Servers with a connection open and free work at the same time, except
+-- on Windows, and share one timeout (see 'optsTimeout').
 getMany :: Client -> [Key] -> IO [(Key, (Value, Flags, Version))]
 getMany c keys = do
   replies <- keyedBatchOp c [(key, getManyRequest) | key <- keys]

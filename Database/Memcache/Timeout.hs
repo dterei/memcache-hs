@@ -17,7 +17,7 @@ thread that is paused while it evaluates one holds up every thread that changes
 the queue after it. With many busy threads, much of their time can go on that.
 -}
 module Database.Memcache.Timeout (
-        Timeouts, newTimeouts, timeoutRestartable
+        Timeouts, newTimeouts, timeoutRestartable, nextLook
     ) where
 
 import           Control.Concurrent       (ThreadId, forkIOWithUnmask, killThread, myThreadId, threadDelay, throwTo)
@@ -27,13 +27,13 @@ import           Control.Monad            (foldM, unless, void, when, (<$!>))
 import           Data.IORef               (IORef, atomicWriteIORef, newIORef, readIORef)
 import           Data.Maybe               (fromMaybe, isNothing)
 import           GHC.Clock                (getMonotonicTimeNSec)
-import           GHC.Conc                 (TVar, ThreadStatus (..), atomically, newTVarIO, readTVar, threadStatus,
-                                           writeTVar)
+import           GHC.Conc                 (STM, TVar, ThreadStatus (..), atomically, newTVarIO, readTVar, readTVarIO,
+                                           retry, threadStatus, writeTVar)
 
 -- | A time limit in microseconds, the thread that watches, if any, or that is
 -- about to fork the one that will, and the actions running under the limit,
--- some of which may have finished.
-data Timeouts = Timeouts !Int !(TVar (Maybe ThreadId, [Running]))
+-- some of which may have finished. Then how often it has looked at them.
+data Timeouts = Timeouts !Int !(TVar (Maybe ThreadId, [Running])) !(TVar Int)
 
 data Running = Running
   { worker   :: !ThreadId
@@ -45,14 +45,21 @@ data Running = Running
   }
 
 newTimeouts :: Int -> IO Timeouts
-newTimeouts usecs = Timeouts usecs <$> newTVarIO (Nothing, [])
+newTimeouts usecs = Timeouts usecs <$> newTVarIO (Nothing, []) <*> newTVarIO 0
+
+-- | Give a transaction that waits until the thread that watches next looks at
+-- the running actions, which it does every 10 ms or so.
+nextLook :: Timeouts -> IO (STM ())
+nextLook (Timeouts _ _ looks) = do
+    before <- readTVarIO looks
+    return $ readTVar looks >>= \now -> when (now == before) retry
 
 -- | Like 'System.Timeout.timeout', but the action is given an action that
 -- starts its time again, from the moment it is run. As with
 -- 'System.Timeout.timeout', a time below zero means none, and zero gives
 -- 'Nothing' without running the action.
 timeoutRestartable :: Timeouts -> (IO () -> IO a) -> IO (Maybe a)
-timeoutRestartable timeouts@(Timeouts usecs running) action
+timeoutRestartable timeouts@(Timeouts usecs running _) action
     | usecs < 0 = Just <$> action (return ())
     | usecs == 0 = return Nothing
     | otherwise = do
@@ -84,7 +91,7 @@ timeoutRestartable timeouts@(Timeouts usecs running) action
 -- much of the time. It never waits longer than the limit, so it sees each
 -- action by about when the action's time runs out.
 watch :: Timeouts -> ThreadId -> IO ()
-watch (Timeouts usecs running) before = do
+watch (Timeouts usecs running looks) before = do
     me <- myThreadId
     replaced <- atomically $ do
         (watcher, actions) <- readTVar running
@@ -97,6 +104,7 @@ watch (Timeouts usecs running) before = do
 
     go me wait = do
         threadDelay wait
+        atomically $ readTVar looks >>= \n -> writeTVar looks $! n + 1
         actions <- atomically $ (snd <$> readTVar running) <* writeTVar running (Just me, [])
         now <- nanoseconds
         left <- foldM (check now) [] actions

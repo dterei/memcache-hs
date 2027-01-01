@@ -123,30 +123,34 @@ module Database.Memcache.Internal.Cluster (
 import           Database.Memcache.Errors
 import qualified Database.Memcache.Internal.Ketama as Ketama
 import           Database.Memcache.Internal.Server
-import           Database.Memcache.Timeout (newTimeouts, timeoutRestartable)
+import           Database.Memcache.Timeout (newTimeouts, nextLook, timeoutRestartable)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (..))
 import           Database.Memcache.Types.Server (Server (generation, slotTaken))
 import           Database.Memcache.Util   (readDecimal, toMicroseconds)
 
-import           Control.Concurrent       (threadDelay)
+import           Control.Concurrent       (threadDelay, yield)
 import           Control.Concurrent.MVar  (MVar, readMVar)
-import           Control.Monad            (foldM, unless, void, when, (<=<))
+import           Control.Monad            (foldM, forM, forM_, unless, void, when, (<=<))
 import           Data.ByteString          (ByteString)
 import qualified Data.ByteString          as B
 import qualified Data.ByteString.Char8    as C
 import           Data.Default
 import           Data.IORef
-import           Data.List                (find, sortOn)
+import           Data.List                (find, sortOn, transpose)
 import           Data.Maybe               (isJust)
 import qualified Data.Text                as T
 import qualified Data.Text.Encoding       as T
 import           Data.Time.Clock          (NominalDiffTime)
 import           Data.Time.Clock.POSIX    (getPOSIXTime)
 import qualified Data.Vector              as V
-import           UnliftIO.Exception       (Exception, SomeException, fromException, handle, throwIO, try)
-import           Database.Memcache.Internal.Socket (Response(..), WireKey, checkIdle, encodeKey, noOpRequest,
-                                                    recvResponse, responseStatus, sendRaw, sendRequests)
+import           GHC.Conc                 (readTVar, readTVarIO)
+import           System.Info              (os)
+import           UnliftIO.Exception       (Exception, SomeException, fromException, handle, mask, onException, throwIO,
+                                           toException, try)
+import           Database.Memcache.Internal.Socket (Partial, Response(..), WireKey, checkIdle, encodeKey, isReadable,
+                                                    noOpRequest, recvMore, recvResponse, responseLength, responseStatus,
+                                                    sendRaw, sendRequests, takeResponse, waitReadable)
 
 -- | Number of times to retry an operation against a server after its first
 -- attempt fails, before giving up (see 'optsServerRetries').
@@ -243,7 +247,10 @@ data Options = Options {
         -- server then wait for a free one if its pool has no other (it holds
         -- up to four by default; see 'soNumResources'), and those that run
         -- out of time waiting throw v'Timeout' without marking the server
-        -- down, as below.
+        -- down, as below. Servers that work on a call's batches at the same
+        -- time share one timeout, which starts again with each batch sent,
+        -- with each reply read, and whenever as many bytes have come as the
+        -- longest reply has.
         --
         -- An attempt that runs out of time while it is still waiting for a
         -- free connection never reached the server. It is retried like any
@@ -571,7 +578,9 @@ keyedOpWith c resend check k makeReq = do
 -- flag, in decimal, as the batch encoders in
 -- "Database.Memcache.Internal.Socket" do. memcached copies it into the reply,
 -- and that matches the reply to its request. A request may get no reply, as a
--- quiet miss does. The results are in the order of the requests.
+-- quiet miss does. The results are in the order of the requests. The servers
+-- are sent their first batches together, up to 512 KiB at a time, then their
+-- second ones, and so on.
 --
 -- Like 'keyedOp', a batch is sent again after a failure, even one after the
 -- server may have carried out some of its requests, so use it only for
@@ -584,7 +593,8 @@ keyedOpWith c resend check k makeReq = do
 -- sending the batch, and each later reply's counts from when the reply before
 -- it was read. So a server that sends each reply just in time can hold a
 -- batch of /n/ requests for about /n/ + 1 timeouts per attempt, the reply
--- that ends the batch included, as /n/ single requests would.
+-- that ends the batch included, as /n/ single requests would. Batches sent
+-- together share a timeout in their first attempt (see 'optsTimeout').
 --
 -- A miss reply (@EN@) with no opaque is skipped, as there is nothing to
 -- return for it. memcached sends one when a read from extstore misses (for
@@ -603,7 +613,12 @@ keyedOpWith c resend check k makeReq = do
 keyedBatchOp :: Cluster -> [(Key, WireKey -> Int -> ByteString)] -> IO [(Key, Response)]
 keyedBatchOp c requests = do
     groups <- foldM add [] (zip [0..] requests)
-    map snd . sortOn fst . concat <$> mapM run groups
+    -- Each round has at most one batch for each server.
+    let rounds = transpose
+          [ [(server, batch) | batch <- split batchSize batchBytes (B.length . request) (reverse items)]
+          | (server, items) <- groups ]
+        parts = concatMap (split maxBound roundBytes (sum . map (B.length . request) . snd)) rounds
+    map snd . sortOn fst . concat <$> mapM runRound parts
   where
     add groups (opaque, (key, makeRequest)) = do
       wire <- either (throwIO . ClientError) return (encodeKey key)
@@ -623,18 +638,168 @@ keyedBatchOp c requests = do
       | generation s == generation s' = sid s == sid s'
       | otherwise = s == s'
 
-    run (server, items) = concat <$> mapM (runBatch server) (batches (reverse items))
+    runRound [] = return []
+    runRound todo@(first : others) = do
+      -- On Windows we can't tell which connections have replies (see
+      -- 'isReadable'), so there the servers work one after another.
+      (sent, left) <- if null others || os == "mingw32" then return ([], todo) else together todo
+      -- These have all failed by now, so one delay does for them all.
+      let failures = zip [(one, err) | (one, Left err) <- sent] (cFailDelay c : repeat 0)
+      retried <- forM failures $ \((one, err), delay) -> runBatch (Just (err, delay)) one
+      if null sent
+        -- Wait for the first server's connection, or open it.
+        then (++) <$> runBatch Nothing first <*> runRound others
+        else (concat (retried ++ [replies | (_, Right replies) <- sent]) ++) <$> runRound left
 
-    -- Write the whole batch in one go, then read it back. Batches are bounded
-    -- so the server's replies cannot fill the socket buffers while we are
-    -- still writing, which would deadlock both ends until the op times out.
-    -- Each reply has a timeout of its own, which recvUntilMN starts once it
-    -- has read the reply before. The requests go as a list, so that over TLS
-    -- each record holds whole requests or part of just one.
-    runBatch server items = retryOp c server $ \_ server' restartTimeout ->
-      withSocket server' $ \connection -> do
-        sendRequests connection (map request items ++ [noOpRequest])
-        recvUntilMN restartTimeout connection items []
+    runBatch failure (server, items) = retryOpAfter failure c server $ \_ server' restartTimeout ->
+      withSocket server' $ \conn -> do
+        sendBatch conn items
+        recvUntilMN restartTimeout conn items []
+
+    -- Make the first attempt at the batches of the servers that have a
+    -- connection open and free: send them all before waiting for any replies,
+    -- so that the servers work at the same time. Gives those batches, with
+    -- their replies or what went wrong, and the others. As this neither waits
+    -- for a connection nor opens one, a server that is busy or can't be
+    -- reached doesn't tie up connections to the rest.
+    together todo = mask $ \restore -> do
+      -- The batches sent but not answered, after the one being sent or read.
+      reading <- newIORef []
+      done <- newIORef []
+      -- How many bytes have come since the timeout last started.
+      received <- newIORef 0
+      let -- One timeout covers all the servers, and starts again with each
+          -- batch sent, each reply, and as many bytes as the longest reply has.
+          -- When it runs out, every server with nothing to read is late, and
+          -- not only the first.
+          run steps = do
+            writeIORef received 0
+            result <- try $ timeoutRestartable (cTimeouts c) $ \restart -> steps (restart >> writeIORef received 0)
+            sent <- readIORef reading
+            case (result, sent) of
+              (Left err, s : others) -> failed err [s] others
+              (Right Nothing, s : others) -> do
+                ready <- mapM (isReadable . connection . held) others
+                failed (toException (ClientError Timeout))
+                  (s : [o | (o, False) <- zip others ready]) [o | (o, True) <- zip others ready]
+              _ -> return ()
+
+          -- Read what is still to come, but send no more batches, so that
+          -- servers that fail together don't take a timeout each before the
+          -- call can give up.
+          failed err late others = do
+            writeIORef reading others
+            forM_ late $ \s -> modifyIORef' done ((batch s, Left err) :) >> discard (held s)
+            run (readAll 1)
+
+          sendAll restartTimeout = forM_ todo $ \one@(server, items) -> do
+            readUrgent restartTimeout
+            free <- tryTakeSocket server
+            forM_ free $ \conn -> do
+              sent <- readIORef reading
+              let s = Sent one conn Nothing items []
+              writeIORef reading (s : sent)
+              restore (sendBatch (connection conn) items) <* restartTimeout
+              writeIORef reading (sent ++ [s])
+
+          -- Give back the connections that requests are waiting for, if their
+          -- replies have come, before sending another batch.
+          readUrgent restartTimeout = do
+            (urgent, _) <- readIORef reading >>= byUrgency
+            ready <- firstReadable urgent
+            forM_ ready $ \s -> readFrom restartTimeout s >> readUrgent restartTimeout
+
+          -- With replies from all the servers to read, the call may never have
+          -- to wait. So now and then let other threads run, about as often as
+          -- large calls do that wait for one server after another.
+          readAll n restartTimeout = do
+            sent <- readIORef reading
+            unless (null sent) $ do
+              when (n `rem` 64 == (0 :: Int)) yield
+              restore (nextToRead sent) >>= readFrom restartTimeout
+              readAll (n + 1) restartTimeout
+
+          readFrom restartTimeout s = do
+            others <- filter (not . sameServer (fst (batch s)) . fst . batch) <$> readIORef reading
+            writeIORef reading (s : others)
+            -- Receive only once: waiting for the rest of a reply would hold up
+            -- the other servers.
+            step <- restore $ do
+              recvMore (connection (held s)) (partial s) >>= modifyIORef' received . (+)
+              readWhole restartTimeout s
+            case step of
+              Left s' -> do
+                writeIORef reading (s' : others)
+                -- The servers may share a slow link, so none is late if as many
+                -- bytes have come as the longest reply has: that one would have
+                -- come in time alone. Over TLS, no length is known until a whole
+                -- record has come, so until then take the most that one holds.
+                total <- readIORef received
+                let longest = maximum (map (maybe 16384 responseLength . partial) (s' : others))
+                when (total >= longest) restartTimeout
+              Right replies -> do
+                writeIORef reading others
+                modifyIORef' done ((batch s, Right replies) :)
+                giveBack (held s)
+      run (\restartTimeout -> sendAll restartTimeout >> readAll 1 restartTimeout)
+        `onException` (readIORef reading >>= mapM_ (discard . held))
+      results <- readIORef done
+      let unsent (server, _) = not $ any (sameServer server . fst . fst) results
+      return (reverse results, filter unsent todo)
+
+    -- Wait until there is something to read. With nothing to read yet, wait
+    -- only for the urgent ones and the first of the others: the rest will
+    -- likely have come by then, and to wait for them all takes much more CPU.
+    -- But look at them all every 10 ms or so, as what comes from any of them
+    -- can start the timeout again.
+    nextToRead [s] = return s
+    nextToRead sent = do
+      (urgent, others) <- byUrgency sent
+      ready <- firstReadable (urgent ++ others)
+      case ready of
+        Just s -> return s
+        Nothing -> do
+          look <- nextLook (cTimeouts c)
+          waitReadable (map (connection . held) (urgent ++ take 1 others)) $ do
+            counts <- mapM (readTVar . waiters) others
+            when (all (== 0) counts) look
+          nextToRead sent
+
+    -- The batches whose connection a request is waiting for, and the others.
+    byUrgency sent = do
+      counts <- mapM (readTVarIO . waiters) sent
+      return ([s | (s, n) <- zip sent counts, n > 0], [s | (s, 0) <- zip sent counts])
+
+    waiters = waiting . fst . batch
+
+    firstReadable [] = return Nothing
+    firstReadable (s : rest) = do
+      readable <- isReadable (connection (held s))
+      if readable then return (Just s) else firstReadable rest
+
+    -- Read the replies that have come whole.
+    readWhole restartTimeout s = do
+      reply <- takeResponse (connection (held s)) (partial s)
+      case reply of
+        Left part -> return (Left s { partial = part })
+        Right response -> do
+          step <- restartTimeout >> match response (expected s) (got s)
+          case step of
+            Left (rest, acc) -> readWhole restartTimeout s { partial = Nothing, expected = rest, got = acc }
+            Right replies -> return (Right replies)
+
+    -- Write the whole batch in one go. Batches are bounded so the server's
+    -- replies cannot fill the socket buffers while we are still writing, which
+    -- would deadlock both ends until the op times out. The requests go as a
+    -- list, so that over TLS each record holds whole requests or part of just
+    -- one.
+    sendBatch conn items = sendRequests conn (map request items ++ [noOpRequest])
+
+    -- Each reply has a timeout of its own, started once the reply before it
+    -- has been read.
+    recvUntilMN restartTimeout conn pending acc = do
+      response <- recvResponse conn <* restartTimeout
+      match response pending acc >>= either (uncurry (recvUntilMN restartTimeout conn)) return
 
     -- memcached answers in order, so each reply must carry the opaque of a
     -- request after the one the previous reply answered; the requests in
@@ -650,16 +815,17 @@ keyedBatchOp c requests = do
     -- can't be matched instead: memcached echoes a key raw or as base64
     -- according to how its item was stored, not how the request sent it, and
     -- a raw key can contain a newline.
-    recvUntilMN restartTimeout connection pending acc = do
-      response <- recvResponse connection <* restartTimeout
+    -- Gives the requests still to be answered and the replies so far, last
+    -- first, or all the replies once the batch has ended.
+    match response pending acc = do
       void (responseStatus response)
       let token = find (B.isPrefixOf "O") (responseTokens response)
           opaque = readDecimal . B.drop 1 =<< token
       case (responseCode response, token) of
-        ("MN", _) -> return (reverse acc)
-        ("EN", Nothing) | _ : rest <- pending -> recvUntilMN restartTimeout connection rest acc
+        ("MN", _) -> return (Right (reverse acc))
+        ("EN", Nothing) | _ : rest <- pending -> return (Left (rest, acc))
         _ -> case dropWhile (\(n, _, _) -> Just n /= opaque) pending of
-          (n, key, _) : rest -> recvUntilMN restartTimeout connection rest ((n, (key, response)) : acc)
+          (n, key, _) : rest -> return (Left (rest, (n, (key, response)) : acc))
           [] -> throwIO $ ProtocolError UnexpectedResponse
             { protocolError = "Expected a reply to a request in the batch, got: "
                 <> show (C.unwords (responseCode response : responseTokens response)) }
@@ -668,7 +834,7 @@ keyedBatchOp c requests = do
 
     batchSize = 256 :: Int
 
-    -- The whole batch must be sent within the timeout of its first reply, so
+    -- The whole batch must be sent within a single timeout ('optsTimeout'), so
     -- a batch also closes once its requests reach 1 MiB, memcached's default
     -- item size limit. Sending a batch then takes no longer than sending a
     -- single large store; a request over the limit goes in a batch of its
@@ -676,14 +842,37 @@ keyedBatchOp c requests = do
     -- the replies have a timeout each, as a single get's does.
     batchBytes = 1048576 :: Int
 
-    batches [] = []
-    batches xs = batch : batches rest
-      where (batch, rest) = splitBatch 0 0 [] xs
+    -- Batches sent together share the client's link, so the first reply may
+    -- come only once nearly all of them have crossed it, within one timeout.
+    -- So together they come to at most half of what a batch alone may.
+    roundBytes = batchBytes `div` 2
 
-    splitBatch !n !bytes batch (x:xs)
-      | n == 0 || (n < batchSize && bytes' <= batchBytes) = splitBatch (n + 1) bytes' (x : batch) xs
-      where bytes' = bytes + B.length (request x)
-    splitBatch _ _ batch xs = (reverse batch, xs)
+-- | Split a list into parts of at most the given number of items and of the
+-- given total size, or of one item.
+split :: Int -> Int -> (a -> Int) -> [a] -> [[a]]
+{-# INLINE split #-}
+split most limit size = go
+  where
+    go [] = []
+    go xs = part : go rest
+      where (part, rest) = next 0 0 [] xs
+
+    next !n !total part (x : xs)
+      | n == 0 || (n < most && total' <= limit) = next (n + 1) total' (x : part) xs
+      where total' = total + size x
+    next _ _ part xs = (reverse part, xs)
+
+-- | A batch sent on a connection that the operation holds.
+data Sent = Sent
+  { batch    :: (Server, [(Int, Key, ByteString)])
+  , held     :: Held
+  -- | The part that has come of the next reply.
+  , partial  :: Maybe Partial
+  -- | The requests still to be answered.
+  , expected :: [(Int, Key, ByteString)]
+  -- | The replies so far, last first.
+  , got      :: [(Int, (Key, Response))]
+  }
 
 -- | Run a Memcached operation against any single server in the cluster,
 -- handling any failures that occur, retrying the specified number of times.
@@ -793,9 +982,18 @@ forAliveServers c f = do
 -- request that mustn't be sent twice. A failure after that isn't retried,
 -- whatever retries are left: it marks the server dead, as the last attempt's
 -- failure does, and is rethrown.
-retryOp :: forall a. Cluster -> Server -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
+retryOp :: Cluster -> Server -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
 {-# INLINE retryOp #-}
-retryOp Cluster{..} s op = go cRetries
+retryOp = retryOpAfter Nothing
+
+-- | @retryOp@, but if the first attempt has been made and has failed, start
+-- from there, with the given delay before the second.
+retryOpAfter
+  :: forall a. Maybe (SomeException, Int) -> Cluster -> Server -> (IORef Bool -> Server -> IO () -> IO a) -> IO a
+{-# INLINE retryOpAfter #-}
+retryOpAfter failure Cluster{..} s op = case failure of
+    Nothing -> go cRetries
+    Just (err, delay) -> newIORef False >>= \sent -> handleErrs delay cRetries sent err
   where
     -- An attempt's exception is handled once 'try' has returned it, rather
     -- than in a handler. A handler runs with asynchronous exceptions masked,
@@ -807,7 +1005,7 @@ retryOp Cluster{..} s op = go cRetries
     {-# INLINE go #-}
     go !n = do
         sent <- newIORef False
-        try (attempt sent) >>= either (handleErrs n sent) return
+        try (attempt sent) >>= either (handleErrs cFailDelay n sent) return
 
     -- One attempt at the operation, with its own timeout and @slotTaken@.
     attempt :: IORef Bool -> IO a
@@ -822,12 +1020,12 @@ retryOp Cluster{..} s op = go cRetries
                     then throwIO (ClientError Timeout)
                     else throwIO WaitedForSlot
 
-    handleErrs :: Int -> IORef Bool -> SomeException -> IO a
+    handleErrs :: Int -> Int -> IORef Bool -> SomeException -> IO a
     {-# INLINE handleErrs #-}
-    handleErrs n sent err
+    handleErrs delay n sent err
         | clientFault err = throwIO err
         | otherwise = case fromException err of
-            Just WaitedForSlot -> retryOr n $ throwIO (ClientError Timeout)
+            Just WaitedForSlot -> retryOr delay n $ throwIO (ClientError Timeout)
             Nothing -> do
                 -- The attempt's own connection, if it had one, is closed
                 -- already, unless the operation had given it back before
@@ -843,14 +1041,15 @@ retryOp Cluster{..} s op = go cRetries
                 let giveUp = do
                       writeIORef (failed s) =<< getPOSIXTime
                       throwIO err
-                if once then giveUp else retryOr n giveUp
+                if once then giveUp else retryOr delay n giveUp
 
-    -- Retry the operation if it has retries left, or else give up.
-    retryOr :: Int -> IO a -> IO a
+    -- Retry the operation, after the delay, if it has retries left, or else
+    -- give up.
+    retryOr :: Int -> Int -> IO a -> IO a
     {-# INLINE retryOr #-}
-    retryOr n giveUp
+    retryOr delay n giveUp
         | n <= 0 = giveUp
-        | otherwise = threadDelay cFailDelay >> go (n - 1)
+        | otherwise = threadDelay delay >> go (n - 1)
 
 -- | Thrown by an attempt that runs out of time while it waits for a slot in
 -- the server's pool. @retryOp@ retries it like a failure, but without closing

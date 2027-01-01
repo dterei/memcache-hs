@@ -48,6 +48,8 @@ data MockResponse
     | ReplyThenClose B.ByteString
     -- | Wait this many milliseconds, then take the given action.
     | DelayMS Int MockResponse
+    -- | Run this action, then take the given one.
+    | RunThen (IO ()) MockResponse
     -- | Read the request but send nothing back.
     | Noop
     -- | Send these bytes over and over until the client closes the
@@ -332,6 +334,7 @@ serveConnection greeting client remaining received closed =
       Noop          -> return True
       MR bytes      -> N.sendAll client bytes >> return True
       DelayMS ms r' -> threadDelay (ms * 1000) >> respond r'
+      RunThen io r' -> io >> respond r'
       CloseConnection -> return False
       ReplyThenClose bytes -> N.sendAll client bytes >> return False
       Repeat bytes  -> forever (N.sendAll client bytes)
