@@ -3,7 +3,7 @@
 -- | Servers emulated in memory, for the overhead benchmarks. A client of them
 -- does all of its own work, but its connections answer each request from a
 -- store, as memcached 1.6 would, instead of sending it over the network.
-module Emulator (emulatedServers, emulator, received) where
+module Emulator (emulatedServers, emulator, copyChunks) where
 
 import           Control.Concurrent        (forkIO, killThread)
 import           Control.Exception         (IOException, bracketOnError, catch)
@@ -11,17 +11,16 @@ import           Control.Monad             (foldM, forever)
 import           Data.ByteString           (ByteString)
 import qualified Data.ByteString           as B
 import qualified Data.ByteString.Char8     as C
-import qualified Data.ByteString.Internal  as BI
 import qualified Data.ByteString.Unsafe    as BU
 import           Data.IORef
 import qualified Data.Map.Strict           as Map
 import           Data.Maybe                (fromMaybe, isJust, listToMaybe)
-import           Data.Word                 (Word64)
+import           Data.Word                 (Word64, Word8)
 import           Database.Memcache.Internal.Server (Server, ServerOptions, newServerWith)
-import           Database.Memcache.Internal.Socket (Connection, Transport (..), newConnectionWith)
+import           Database.Memcache.Internal.Socket (Connection, Transport (..), bufferedRecv, newConnectionWith)
 import           Database.Memcache.Types   (ServerSpec (..))
 import           Foreign.Marshal.Utils     (copyBytes)
-import           Foreign.Ptr               (castPtr, plusPtr)
+import           Foreign.Ptr               (Ptr, castPtr, plusPtr)
 import qualified Network.Socket            as N
 
 -- | Servers for @optsServerSpecsToServers@, and an action that stops them.
@@ -88,28 +87,28 @@ newItem v = Item v (decimal (fromIntegral (B.length v)))
 
 -- | A transport that answers the requests it sends into a buffer of replies,
 -- which it then receives from. As the socket's transport does, it sends the
--- requests as one string, and receives into a new buffer.
+-- requests as one string, and receives through 'bufferedRecv'.
 transport :: Store -> IO Transport
 transport store = do
   pending <- newIORef []
+  recv <- bufferedRecv $ \buffer n -> do
+    (taken, rest) <- splitChunks n <$> readIORef pending
+    writeIORef pending rest
+    copyChunks buffer taken
   return Transport
     { transportSend = \requests -> do
         replies <- answer store (B.concat requests)
         modifyIORef' pending (++ replies)
-    , transportRecv = \n -> do
-        (taken, rest) <- splitChunks n <$> readIORef pending
-        writeIORef pending rest
-        received n taken
+    , transportRecv = recv
     , transportClose = return ()
     }
 
--- | The chunks as a socket's receive of at most the given number of bytes
--- returns them: copied into a new buffer of that size, and from there into
--- one of their own size if they don't fill it.
-received :: Int -> [ByteString] -> IO ByteString
-received n chunks = BI.createAndTrim n $ \buffer -> foldM (copy buffer) 0 chunks
+-- | Copy the chunks into the buffer, one after another, and return how many
+-- bytes they hold.
+copyChunks :: Ptr Word8 -> [ByteString] -> IO Int
+copyChunks buffer = foldM copy 0
   where
-    copy buffer offset chunk = BU.unsafeUseAsCStringLen chunk $ \(bytes, len) ->
+    copy offset chunk = BU.unsafeUseAsCStringLen chunk $ \(bytes, len) ->
       (offset + len) <$ copyBytes (buffer `plusPtr` offset) (castPtr bytes) len
 
 -- | The first chunks, making at most the given number of bytes, splitting a

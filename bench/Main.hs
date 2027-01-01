@@ -88,8 +88,8 @@ micro = bgroup "micro"
 
 -- | Receive a reply with 'recvResponse', from a transport that sends it over
 -- and over, at most the bytes asked for at a time and never past its end, so
--- that each receive reads it once, into a new buffer as a socket's does. The
--- connection's socket is never connected.
+-- that each receive reads it once, through 'bufferedRecv' as a socket's does.
+-- The connection's socket is never connected.
 recv :: String -> B.ByteString -> Benchmark
 recv name reply = envWithCleanup replaying (\(Shared connection) -> closeConnection connection) $
   \ ~(Shared connection) -> bench name $ nfIO (fields <$> recvResponse connection)
@@ -97,12 +97,13 @@ recv name reply = envWithCleanup replaying (\(Shared connection) -> closeConnect
     replaying = do
       sock <- N.socket N.AF_INET N.Stream N.defaultProtocol
       left <- newIORef $! reply
+      receive <- bufferedRecv $ \buffer n -> do
+        (chunk, rest) <- B.splitAt n . (\l -> if B.null l then reply else l) <$> readIORef left
+        writeIORef left rest
+        copyChunks buffer [chunk]
       Shared <$> newConnectionWith sock Transport
         { transportSend = \_ -> return ()
-        , transportRecv = \n -> do
-            (chunk, rest) <- B.splitAt n . (\l -> if B.null l then reply else l) <$> readIORef left
-            writeIORef left rest
-            received n [chunk]
+        , transportRecv = receive
         , transportClose = N.close sock
         }
     -- Response has no NFData instance.
