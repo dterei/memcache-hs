@@ -186,12 +186,44 @@ test-suite integration
     , time
     , unliftio
 
-benchmark parser
+-- The client and tls groups need memcached on PATH, as the integration tests do.
+benchmark memcache-bench
   import:           shared
   type:             exitcode-stdio-1.0
   hs-source-dirs:   bench
-  main-is:          Parser.hs
+  main-is:          Main.hs
+  other-modules:
+    Emulator
+    Memcached
   other-extensions: OverloadedStrings
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-T"
   build-depends:
-    , criterion
+    , containers
+    , deepseq
+    , directory
     , memcache
+    , network
+    , process
+    , tasty
+    -- 0.4.1 reads the bytes allocated after a collection; earlier versions
+    -- miss the last of them.
+    , tasty-bench  >=0.4.1
+    , unliftio
+
+benchmark memcache-load
+  import:           shared
+  type:             exitcode-stdio-1.0
+  hs-source-dirs:   bench
+  main-is:          Load.hs
+  other-modules:    Memcached
+  other-extensions: OverloadedStrings
+  ghc-options:      -threaded -rtsopts "-with-rtsopts=-N -T"
+  build-depends:
+    , containers
+    , deepseq
+    , directory
+    , memcache
+    , network
+    , process
+    , unliftio
+    , vector

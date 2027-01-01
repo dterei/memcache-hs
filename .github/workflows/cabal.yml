@@ -91,6 +91,11 @@ jobs:
       - run: cabal build all
       # One suite at a time, so their output isn't interleaved.
       - run: cabal test all -j1 --test-show-details=direct
+      # Each benchmark once, to check that they run, not to time anything.
+      - name: Run the benchmarks once
+        run: |
+          cabal bench memcache-bench --benchmark-options='--stdev Infinity'
+          cabal bench memcache-load --benchmark-options='--duration 1 --warmup 0 --runs 1'
       - name: Build documentation
         run: cabal haddock lib:memcache
 
