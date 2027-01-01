@@ -126,8 +126,8 @@ import           Database.Memcache.Internal.Server
 import           Database.Memcache.Timeout (newTimeouts, timeoutRestartable)
 import           Database.Memcache.Types
 import           Database.Memcache.Types.Cluster (Cluster (..))
-import           Database.Memcache.Types.Server (Server (slotTaken))
-import           Database.Memcache.Util   (toMicroseconds)
+import           Database.Memcache.Types.Server (Server (generation, slotTaken))
+import           Database.Memcache.Util   (readDecimal, toMicroseconds)
 
 import           Control.Concurrent       (threadDelay)
 import           Control.Concurrent.MVar  (MVar, readMVar)
@@ -610,14 +610,18 @@ keyedBatchOp c requests = do
       server <- cGetServerForKey c c key
       case server of
         Nothing -> throwIO $ ClientError NoServersReady
-        Just s -> return (insertGroup s (opaque, key, opaqueFlag opaque, makeRequest wire opaque) groups)
-
-    opaqueFlag opaque = C.pack ('O' : show opaque)
+        Just s -> return (insertGroup s (opaque, key, makeRequest wire opaque) groups)
 
     insertGroup s item [] = [(s, [item])]
     insertGroup s item ((s', items):rest)
-      | s == s' = (s', item:items) : rest
+      | sameServer s s' = (s', item:items) : rest
       | otherwise = (s', items) : insertGroup s item rest
+
+    -- Same as s == s', but quicker: servers with the same 'generation' IORef
+    -- are copies of one server, so they have the same host and port.
+    sameServer s s'
+      | generation s == generation s' = sid s == sid s'
+      | otherwise = s == s'
 
     run (server, items) = concat <$> mapM (runBatch server) (batches (reverse items))
 
@@ -649,16 +653,18 @@ keyedBatchOp c requests = do
     recvUntilMN restartTimeout connection pending acc = do
       response <- recvResponse connection <* restartTimeout
       void (responseStatus response)
-      case (responseCode response, find (B.isPrefixOf "O") (responseTokens response)) of
+      let token = find (B.isPrefixOf "O") (responseTokens response)
+          opaque = readDecimal . B.drop 1 =<< token
+      case (responseCode response, token) of
         ("MN", _) -> return (reverse acc)
         ("EN", Nothing) | _ : rest <- pending -> recvUntilMN restartTimeout connection rest acc
-        (_, opaque) -> case dropWhile (\(_, _, opaque', _) -> Just opaque' /= opaque) pending of
-          (n, key, _, _) : rest -> recvUntilMN restartTimeout connection rest ((n, (key, response)) : acc)
+        _ -> case dropWhile (\(n, _, _) -> Just n /= opaque) pending of
+          (n, key, _) : rest -> recvUntilMN restartTimeout connection rest ((n, (key, response)) : acc)
           [] -> throwIO $ ProtocolError UnexpectedResponse
             { protocolError = "Expected a reply to a request in the batch, got: "
                 <> show (C.unwords (responseCode response : responseTokens response)) }
 
-    request (_, _, _, req) = req
+    request (_, _, req) = req
 
     batchSize = 256 :: Int
 
@@ -672,13 +678,12 @@ keyedBatchOp c requests = do
 
     batches [] = []
     batches xs = batch : batches rest
-      where (batch, rest) = splitBatch 0 0 xs
+      where (batch, rest) = splitBatch 0 0 [] xs
 
-    splitBatch n bytes (x:xs)
-      | n == 0 || (n < batchSize && bytes' <= batchBytes) =
-          let (batch, rest) = splitBatch (n + 1) bytes' xs in (x : batch, rest)
+    splitBatch !n !bytes batch (x:xs)
+      | n == 0 || (n < batchSize && bytes' <= batchBytes) = splitBatch (n + 1) bytes' (x : batch) xs
       where bytes' = bytes + B.length (request x)
-    splitBatch _ _ xs = ([], xs)
+    splitBatch _ _ batch xs = (reverse batch, xs)
 
 -- | Run a Memcached operation against any single server in the cluster,
 -- handling any failures that occur, retrying the specified number of times.
