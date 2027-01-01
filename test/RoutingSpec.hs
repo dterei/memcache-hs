@@ -8,9 +8,9 @@ import           Control.Concurrent.MVar   (newMVar, swapMVar)
 import           Control.Monad             (void)
 import qualified Data.ByteString.Char8     as C
 import           Data.Foldable             (for_, toList)
-import           Data.IORef                (readIORef, writeIORef)
+import           Data.IORef                (mkWeakIORef, readIORef, writeIORef)
 import           Data.List                 (group, nub, sort)
-import           Data.Maybe                (listToMaybe, maybeToList)
+import           Data.Maybe                (isNothing, listToMaybe, maybeToList)
 import           Data.Time.Clock.POSIX     (getPOSIXTime)
 import           Data.Word                 (Word32)
 import qualified Database.Memcache.Client  as Client
@@ -21,6 +21,8 @@ import qualified Database.Memcache.Internal.Ketama  as K
 import           Database.Memcache.Internal.Server  (Server, failed, serverHost, serverPort)
 import           Database.Memcache.Types   (Authentication (NoAuth), Key, ServerSpec (..))
 import           KetamaVectors
+import           System.Mem                (performMajorGC)
+import           System.Mem.Weak           (deRefWeak)
 import           Test.Hspec
 import           Test.Hspec.QuickCheck     (prop)
 import           Test.QuickCheck
@@ -287,6 +289,20 @@ routingSpec = do
       void (swapMVar servers =<< getServers fresh)
       markFailed =<< serverNamed fresh "cache3.example.com:11211"
       routes `shouldReturn` map (Just . snd) (scenarioKeys "host4_minus_cache3")
+
+    -- A lone server's keys don't need the ring, but a ring reused for a new
+    -- server with the same host and port must not hold on to the old one.
+    it "doesn't keep a replaced lone server in memory" $ do
+      original <- clusterOf [("10.0.0.1", 11211, 1)]
+      server <- serverNamed original "10.0.0.1:11211"
+      old <- mkWeakIORef (failed server) (pure ())
+      servers <- newMVar =<< getServers =<< clusterOf [("10.0.0.1", 11211, 1)]
+      let discovered = setServers original (Left servers)
+      route discovered "key" `shouldReturn` Just "10.0.0.1:11211"
+      performMajorGC
+      isNothing <$> deRefWeak old `shouldReturn` True
+      -- The cluster, and so its ring, was still reachable.
+      route discovered "key" `shouldReturn` Just "10.0.0.1:11211"
 
     it "rebuilds its ring when a server is added at the end" $ do
       -- As when a refresh finds a new node listed after the others, and keeps
