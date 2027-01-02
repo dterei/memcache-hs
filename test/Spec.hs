@@ -404,7 +404,7 @@ main = hspec $ do
         recvLine connection `shouldReturn` "rest\r"
 
     -- The client reads a line, and with it the first 2,045 bytes of the first
-    -- reply, before the rest is sent. So its 4 KiB reads are out of step with
+    -- reply, before the rest is sent. So its 16 KiB reads are out of step with
     -- the reply, and the reply's END comes in a read that crosses 1 MiB. The
     -- stream ends after the second reply, so that a read with no limit ends
     -- too.

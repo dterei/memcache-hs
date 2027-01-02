@@ -132,7 +132,7 @@ newConnection s = do
 
 -- | A transport's receive, from a function that receives at most the given
 -- number of bytes into a buffer and returns how many it received, 0 once the
--- peer has closed the connection. A receive of at most 4 KiB goes into a
+-- peer has closed the connection. A receive of at most 16 KiB goes into a
 -- buffer kept for every call, and is copied out; a larger one, into a buffer
 -- of its own.
 bufferedRecv :: (Ptr Word8 -> Int -> IO Int) -> IO (Int -> IO ByteString)
@@ -451,7 +451,7 @@ readChunk n (Connection _ transport ref) = do
 
 -- | Smallest single receive.
 minRecvSize :: Int
-minRecvSize = 4096
+minRecvSize = 16 * 1024
 
 -- | Largest single receive. A receive of more than 'minRecvSize' allocates a
 -- buffer of the full requested size, so asking for the whole remainder of a
