@@ -243,7 +243,7 @@ type StatResults = [(ByteString, ByteString)]
 -- opened on first use and reused across requests. A client created for each
 -- request instead opens (and, with credentials, authenticates) a new
 -- connection to every server it uses, every time. Each pool holds as many
--- connections as 'soNumResources' and 'soNumStripes' allow, four by default,
+-- connections as 'soNumResources' and 'soNumStripes' allow, 16 by default,
 -- so concurrent requests to a server beyond that wait for a free connection.
 -- The wait counts towards each attempt's 'optsTimeout'. If the last
 -- attempt runs out of time while still waiting, the server isn't marked down;

@@ -101,7 +101,7 @@ requests. A client created for each request opens a new connection to every
 server it uses (and authenticates, if credentials are set) every time.
 `M.withClient` closes a client's connections when an action ends, so use it
 around your whole program, a worker or a test, not around single requests.
-Each server's pool holds up to four connections by default, so more concurrent
+Each server's pool holds up to 16 connections by default, so more concurrent
 requests than that to the same server wait for a free one; see
 [Architecture Notes](#architecture-notes) to allow more. The wait counts
 towards each attempt's `optsTimeout`. An attempt that runs out of time
@@ -318,8 +318,7 @@ Some changes still compile, but behave differently:
   failures, which throw `MemcacheError`'s `DiscoveryError`.
 - `getMany` and `setMany` return their results in the order of the keys
   given, not grouped by server.
-- Each server's pool holds up to four connections by default, where it held
-  one.
+- Each server's pool holds up to 16 connections by default, where it held one.
 - An expiration over 2147483647 throws `InvalidArgument` before anything is
   sent.
 
@@ -436,13 +435,15 @@ is in use, other requests to that server wait for one, and those that run out
 of time waiting throw `Timeout` without marking the server down. Servers that
 work at the same time share one timeout (see `optsTimeout`).
 
-By default each server's pool holds up to four connections
-(`soNumResources = 4`), so up to four operations against the same server run
+By default each server's pool holds up to 16 connections
+(`soNumResources = 16`), so up to 16 operations against the same server run
 at once, and others wait for a free connection. Raising `soNumResources` in
 the `ServerOptions` set through `optsServerOptions` allows more concurrent
 operations without requiring a separate pool implementation. That helps most
 when many `getMany`, `setMany` or `deleteMany` calls run at once, as each holds
-connections to several servers.
+connections to several servers. memcached accepts a little under 1,024
+connections unless its `-c` option says otherwise, so with many client
+processes, lower `soNumResources` or raise that limit.
 
 Either way, a pool is fine for now.
 
