@@ -1,3 +1,45 @@
+# 0.6.2.0 - January 2nd, 2027
+
+Makes the client faster, most of all with many threads or for batches to
+several servers. In `memcache-load` with the default options, 8 threads make
+about twice as many requests a second as with 0.6.1.0, 32 threads over three
+times as many, and `getMany` from four servers is about three times as fast.
+The public API is unchanged, and keys go to the same servers.
+
+## Behaviour changes
+
+- `defaultServerOptions` has `soNumResources = 16`, where it was 4, so each
+  server's pool holds up to 16 connections by default. memcached's limit is
+  1,024 connections unless its `-c` option says otherwise, so with more than
+  about 60 busy client processes, lower `soNumResources` or raise that limit
+  (#154).
+- `getMany`, `setMany` and `deleteMany` no longer finish with one server before
+  they start on the next: servers with an idle connection work at the same
+  time, except on Windows. They share one `optsTimeout`, which starts again
+  with each batch sent and each reply. Over a slow link, a large `setMany` and
+  requests beside any large call can time out where they didn't before; if so,
+  raise `optsTimeout` (#151).
+- Without TLS, a small value kept from a `getMany` can hold up to 16 KiB in
+  memory, where it was up to 4 KiB, unless you `copy` it (#155).
+
+## Performance
+
+- One thread for each client watches all of its requests' timeouts, where each
+  request set a timer of its own, and requests to a server hold each other up
+  less (#146, #149).
+- `delete`, `increment` and the other operations that mustn't be sent twice use
+  cheaper calls to check that their connection is still open (#150).
+- A client of one server no longer hashes keys (#145).
+- Batches do less work for each key (#148), and numbers in replies are read
+  faster (#144).
+- Without TLS, each connection keeps a 16 KiB buffer to receive into, so small
+  replies no longer allocate 4 KiB each, and a reply of up to 16 KiB can take
+  one receive (#147, #155).
+
+## Development
+
+- `memcache-bench` and `memcache-load` replace the `parser` benchmark (#143).
+
 # 0.6.1.0 - December 23rd, 2026
 
 Adds TLS (#130). Clients made without `tlsServers` work as before.
