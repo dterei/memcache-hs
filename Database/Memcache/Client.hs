@@ -393,7 +393,8 @@ set c k v f e = store c k v f e Nothing Set "SET"
 -- covers waiting for a connection and sending the batch, and each later
 -- reply's starts once the reply before it has been read. So a server that
 -- sends each reply just in time can hold a batch of /n/ pairs for about
--- /n/ + 1 timeouts per attempt, as /n/ calls to 'set' would. When a server
+-- /n/ + 1 timeouts per attempt, as /n/ calls to 'set' would. Servers that
+-- work at the same time share one timeout, as in 'getMany'. When a server
 -- fails part-way through, the requests it was handling are sent again,
 -- storing the same values; the versions returned are from the retry. If this
 -- throws, some of the pairs may have been stored.
