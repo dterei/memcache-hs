@@ -210,7 +210,8 @@ withListener address serveClients action = do
       $ \sock -> do
         N.setSocketOption sock N.ReuseAddr 1
         N.bind sock address
-        N.listen sock 10
+        -- Room for all the connections a test opens at once.
+        N.listen sock 1024
         listeningPort sock >>= putMVar ready
         serveClients sock received closed
     -- A Unix socket has no port.

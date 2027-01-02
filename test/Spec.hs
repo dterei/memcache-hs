@@ -3598,20 +3598,20 @@ main = hspec $ do
 
     it "have the documented values" $ do
       Client.defaultServerSpec `shouldBe` Client.ServerSpec "127.0.0.1" "11211" Client.NoAuth
-      serverFields Client.defaultServerOptions `shouldBe` (4, 1, 300)
-      optionFields Client.defaultOptions `shouldBe` (1, 0.2, 1.5, 0.75, (4, 1, 300))
+      serverFields Client.defaultServerOptions `shouldBe` (16, 1, 300)
+      optionFields Client.defaultOptions `shouldBe` (1, 0.2, 1.5, 0.75, (16, 1, 300))
 
     it "are the values def gives" $ do
       Client.defaultServerSpec `shouldBe` Client.def
       serverFields Client.defaultServerOptions `shouldBe` serverFields Client.def
       optionFields Client.defaultOptions `shouldBe` optionFields Client.def
 
-    it "let a client use four connections to a server at once" $
+    it "let a client use 16 connections to a server at once" $
       withServerAndClient [Noop] $ \server client -> do
         [s] <- toList <$> Cluster.getServers client
-        fillPool s 4
+        fillPool s 16
         -- Each connection checked the version as it opened.
-        mockRequests server `shouldReturn` replicate 4 "version\r\n"
+        mockRequests server `shouldReturn` replicate 16 "version\r\n"
 
   describe "clusters" $ do
     -- A server's sid hashes its host and port, so two servers can have the

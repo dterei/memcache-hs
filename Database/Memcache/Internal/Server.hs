@@ -101,15 +101,15 @@ data ServerOptions
 
 -- | The default server options:
 --
--- * 'soNumResources': 4
+-- * 'soNumResources': 16
 -- * 'soNumStripes': 1
 -- * 'soKeepAlive': 300 seconds
 --
--- That is, at most four connections to each server, each closed once it has
+-- That is, at most 16 connections to each server, each closed once it has
 -- been idle for 300 seconds.
 defaultServerOptions :: ServerOptions
 defaultServerOptions = ServerOptions
-      { soNumResources = 4
+      { soNumResources = 16
       , soNumStripes = 1
       , soKeepAlive = 300
       }
