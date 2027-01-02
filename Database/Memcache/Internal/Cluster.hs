@@ -715,7 +715,7 @@ keyedBatchOp c requests = do
           readAll n restartTimeout = do
             sent <- readIORef reading
             unless (null sent) $ do
-              when (n `rem` 64 == (0 :: Int)) yield
+              when (n `rem` 16 == (0 :: Int)) yield
               restore (nextToRead sent) >>= readFrom restartTimeout
               readAll (n + 1) restartTimeout
 
